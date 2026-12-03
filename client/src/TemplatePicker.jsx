@@ -1,0 +1,64 @@
+import React, { useEffect, useState } from 'react';
+import { api } from './api.js';
+
+const fill = (body, params) => String(body || '').replace(/\{\{\s*(\d+)\s*\}\}/g, (_, i) => params[Number(i) - 1] || `{{${i}}}`);
+
+export default function TemplatePicker({ conv, number, onClose, onSent }) {
+  const [list, setList] = useState(null);
+  const [tid, setTid] = useState('');
+  const [params, setParams] = useState([]);
+  const [media, setMedia] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    api(`/templates?number_id=${conv.number_id}`).then((r) => setList(r.filter((t) => t.status === 'APPROVED'))).catch((e) => setErr(e.message));
+  }, [conv.number_id]);
+
+  const t = list?.find((x) => String(x.id) === String(tid));
+  useEffect(() => { setParams(t ? Array(t.var_count).fill('') : []); setMedia(''); }, [tid]); // eslint-disable-line
+  const needsMedia = t && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(t.header_format);
+
+  async function send(e) {
+    e.preventDefault();
+    setBusy(true); setErr('');
+    try {
+      onSent(await api(`/conversations/${conv.id}/template`, { method: 'POST', body: { template_id: t.id, params, header_media_url: media } }));
+    } catch (e2) { setErr(e2.message); }
+    setBusy(false);
+  }
+
+  return (
+    <div className="modal-back" onMouseDown={onClose}>
+      <form className="modal wide" onMouseDown={(e) => e.stopPropagation()} onSubmit={send}>
+        <h3>Template bhejo</h3>
+        <p className="muted"><strong>{number?.label}</strong> se jayega.</p>
+        {list === null && !err && <div className="empty">Load ho raha hai…</div>}
+        {list && list.length === 0 && <div className="notice bad">Is number ke liye koi approved template nahi mila. Templates page pe jaake "Meta se sync karo" dabao.</div>}
+        {list && list.length > 0 && (
+          <label>Template
+            <select value={tid} onChange={(e) => setTid(e.target.value)} required>
+              <option value="">Chuno…</option>
+              {list.map((x) => <option key={x.id} value={x.id}>{x.name} ({x.language})</option>)}
+            </select>
+          </label>
+        )}
+        {t && (
+          <>
+            {t.header_text && <div className="tpl-prev head">{t.header_text}</div>}
+            <div className="tpl-prev">{fill(t.body_text, params)}</div>
+            {t.footer_text && <div className="tpl-foot">{t.footer_text}</div>}
+            {params.map((p, i) => (
+              <label key={i}>Variable {'{{'}{i + 1}{'}}'}
+                <input value={p} onChange={(e) => setParams(params.map((x, j) => (j === i ? e.target.value : x)))} required />
+              </label>
+            ))}
+            {needsMedia && <label>{t.header_format.toLowerCase()} ka public URL (header)<input value={media} onChange={(e) => setMedia(e.target.value)} placeholder="https://…" required /></label>}
+          </>
+        )}
+        {err && <div className="error">{err}</div>}
+        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!t || busy}>{busy ? '…' : 'Bhejo'}</button></div>
+      </form>
+    </div>
+  );
+}
