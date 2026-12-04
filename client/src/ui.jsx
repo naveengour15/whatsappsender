@@ -21,6 +21,14 @@ const P = {
   edit: 'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',
   upload: 'M12 16V4M7 9l5-5 5 5M4 20h16',
   refresh: 'M20 5v5h-5M4 19v-5h5M6 9a7 7 0 0111-2l3 3M18 15a7 7 0 01-11 2l-3-3',
+  menu: 'M4 7h16M4 12h16M4 17h16',
+  spark: 'M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z',
+  check: 'M5 12l5 5L20 7',
+  chevronRight: 'M9 6l6 6-6 6',
+  dashboard: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+  bell: 'M18 8a6 6 0 10-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 01-3.4 0',
+  volume: 'M11 5L6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 010 7M19 5a9.5 9.5 0 010 14',
+  volumeOff: 'M11 5L6 9H2v6h4l5 4V5zM22 9l-6 6M16 9l6 6',
 };
 
 export function Icon({ name, size = 20 }) {
@@ -32,7 +40,16 @@ export function Icon({ name, size = 20 }) {
   );
 }
 
-const COLORS = ['#0C7A68', '#2B6CB0', '#B7791F', '#9B2C5E', '#5A4FCF', '#B83B2E', '#2F7D4E'];
+const COLORS = [
+  'linear-gradient(135deg, #6d54e8, #4c35bd)',
+  'linear-gradient(135deg, #8b5cf6, #6366f1)',
+  'linear-gradient(135deg, #ec4899, #8b5cf6)',
+  'linear-gradient(135deg, #3b82f6, #6366f1)',
+  'linear-gradient(135deg, #0ea5e9, #4f46e5)',
+  'linear-gradient(135deg, #10b981, #0d9488)',
+  'linear-gradient(135deg, #f59e0b, #ea580c)',
+];
+
 export function Avatar({ name, size = 40 }) {
   const s = (name || '?').trim();
   let h = 0;
@@ -45,13 +62,35 @@ export function Avatar({ name, size = 40 }) {
   );
 }
 
+export function RingGauge({ percent = 0, label, size = 54 }) {
+  const p = Math.max(0, Math.min(100, Number(percent) || 0));
+  const r = 21;
+  const c = 2 * Math.PI * r;
+  const offset = c - (p / 100) * c;
+  return (
+    <div className="ring-gauge" style={{ width: size, height: size }}>
+      <svg viewBox="0 0 52 52" width={size} height={size}>
+        <defs>
+          <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#8b6ef6" />
+            <stop offset="100%" stopColor="#5638d4" />
+          </linearGradient>
+        </defs>
+        <circle className="ring-track" cx="26" cy="26" r={r} />
+        <circle className="ring-fill" cx="26" cy="26" r={r} strokeDasharray={c} strokeDashoffset={offset} />
+      </svg>
+      <span>{label ?? `${p}%`}</span>
+    </div>
+  );
+}
+
 export function Ticks({ status }) {
-  if (status === 'sending') return <span className="tick tick-wait" title="Bhej raha hai">…</span>;
+  if (status === 'sending') return <span className="tick tick-wait" title="Sending">…</span>;
   if (status === 'failed') return <span className="tick tick-fail" title="Failed">!</span>;
   const double = status === 'delivered' || status === 'read';
   return (
     <svg className={`tick ${status === 'read' ? 'tick-read' : ''}`} width="18" height="12" viewBox="0 0 18 12" fill="none"
-      stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-label={status}>
+      stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-label={status}>
       <path d="M1.5 6.5L5 10l7-8" />
       {double && <path d="M7.5 9.5L9 10l7-8" />}
     </svg>
@@ -66,14 +105,14 @@ export function listTime(d) {
   const x = new Date(d), now = new Date();
   if (sameDay(x, now)) return timeShort(x);
   const y = new Date(now); y.setDate(now.getDate() - 1);
-  if (sameDay(x, y)) return 'Kal';
+  if (sameDay(x, y)) return 'Yesterday';
   return `${pad(x.getDate())}/${pad(x.getMonth() + 1)}/${String(x.getFullYear()).slice(2)}`;
 }
 export function dayLabel(d) {
   const x = new Date(d), now = new Date();
-  if (sameDay(x, now)) return 'Aaj';
+  if (sameDay(x, now)) return 'Today';
   const y = new Date(now); y.setDate(now.getDate() - 1);
-  if (sameDay(x, y)) return 'Kal';
+  if (sameDay(x, y)) return 'Yesterday';
   return x.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 export const contactTitle = (c) => c.name || (c.wa_id ? `+${c.wa_id}` : 'Unknown');

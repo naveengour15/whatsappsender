@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { api, setToken } from './api.js';
+import { Icon } from './ui.jsx';
 
 export default function Login({ onDone }) {
   const [email, setEmail] = useState('');
@@ -20,14 +21,24 @@ export default function Login({ onDone }) {
 
   return (
     <div className="login-wrap">
+      <div className="login-orb orb-1" aria-hidden="true" />
+      <div className="login-orb orb-2" aria-hidden="true" />
+      <div className="login-orb orb-3" aria-hidden="true" />
       <form className="login-card" onSubmit={submit}>
-        <div className="login-brand">FSR</div>
-        <h1>WhatsApp Sender</h1>
-        <p className="muted">Apne client ke msg dekho aur reply karo.</p>
-        <label>Email<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoFocus required /></label>
-        <label>Password<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required /></label>
+        <div className="login-top">
+          <div className="login-brand">FSR</div>
+          <span className="pill ok">Cloud API Studio</span>
+        </div>
+        <div>
+          <h1>FSR WhatsApp Sender</h1>
+          <p className="muted">Manage your multi-number WhatsApp inbox, contacts, and broadcasts.</p>
+        </div>
+        <label>Email<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="admin@example.com" autoFocus required /></label>
+        <label>Password<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" required /></label>
         {err && <div className="error">{err}</div>}
-        <button className="btn primary" disabled={busy}>{busy ? 'Ruko…' : 'Login'}</button>
+        <button className="btn primary login-submit" disabled={busy}>
+          {busy ? 'Signing in…' : <>Sign In <Icon name="chevronRight" size={16} /></>}
+        </button>
       </form>
     </div>
   );

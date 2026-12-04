@@ -30,7 +30,7 @@ export default function Contacts({ numberId, number, onOpenChat }) {
     const fd = new FormData(); fd.append('file', f); fd.append('number_id', numberId);
     try {
       const r = await api('/contacts/import', { method: 'POST', body: fd });
-      setMsg({ ok: true, text: `${r.created} naye, ${r.updated} update, ${r.skipped} skip (galat number).` });
+      setMsg({ ok: true, text: `${r.created} created, ${r.updated} updated, ${r.skipped} skipped (invalid phone).` });
       load();
     } catch (e2) { setMsg({ ok: false, text: e2.message }); }
   }
@@ -41,60 +41,63 @@ export default function Contacts({ numberId, number, onOpenChat }) {
   }
 
   async function del(c) {
-    if (!window.confirm(`${c.name || c.wa_id} delete karoge? Iske chat bhi hat jayenge.`)) return;
+    if (!window.confirm(`Delete "${c.name || c.wa_id}"? All associated conversations will also be removed.`)) return;
     await api(`/contacts/${c.id}`, { method: 'DELETE' }); load();
   }
 
   return (
     <div className="page wide-page">
-      <div className="row-between">
+      <div className="page-head">
         <div>
           <h2>Contacts</h2>
-          <p className="muted">{number ? <>Number: <strong>{number.label}</strong> ke contacts ({data.total}).</> : 'Pehle number chuno.'}</p>
+          <p className="muted">{number ? <>Number: <strong>{number.label}</strong> · {data.total} contacts · {tags.length} tags</> : 'Select a WhatsApp number first.'}</p>
         </div>
         <div className="row-gap">
           <input ref={fileRef} type="file" accept=".csv,text/csv" hidden onChange={importCsv} />
-          <button className="btn" onClick={() => fileRef.current.click()} disabled={!numberId}><Icon name="upload" size={15} /> CSV import</button>
-          <button className="btn primary" onClick={() => setEdit({ phone: '', name: '', email: '', notes: '', tags: [] })} disabled={!numberId}><Icon name="plus" size={15} /> Naya contact</button>
+          <button className="btn" onClick={() => fileRef.current.click()} disabled={!numberId}><Icon name="upload" size={15} /> Import CSV</button>
+          <button className="btn primary" onClick={() => setEdit({ phone: '', name: '', email: '', notes: '', tags: [] })} disabled={!numberId}><Icon name="plus" size={15} /> New Contact</button>
         </div>
       </div>
-      <p className="muted small-note">CSV columns: <code>phone, name, email, tags</code> (tags ko ; se alag karo). 10 digit number par India (91) code khud lag jata hai.</p>
+
+      <p className="muted small-note">CSV columns: <code>phone, name, email, tags</code> (separate multiple tags with <code>;</code>). 10-digit numbers automatically get the default country code (91).</p>
       {msg && <div className={msg.ok ? 'notice ok' : 'notice bad'}>{msg.text}</div>}
 
       <div className="toolbar">
-        <div className="search grow"><Icon name="search" size={16} /><input placeholder="Naam, number ya email" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-        <select value={tag} onChange={(e) => setTag(e.target.value)} aria-label="Tag filter">
-          <option value="">Sab tags</option>
+        <div className="search grow"><Icon name="search" size={16} /><input placeholder="Search by name, phone, or email" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+        <select value={tag} onChange={(e) => setTag(e.target.value)} aria-label="Filter by tag">
+          <option value="">All Tags ({tags.length})</option>
           {tags.map((t) => <option key={t.id} value={t.name}>{t.name} ({t.count})</option>)}
         </select>
       </div>
 
       <div className="table-wrap">
         <table>
-          <thead><tr><th>Naam</th><th>Phone</th><th>Tags</th><th>Broadcast</th><th /></tr></thead>
+          <thead><tr><th>Name</th><th>Phone</th><th>Tags</th><th>Broadcast Status</th><th className="acts">Actions</th></tr></thead>
           <tbody>
             {data.rows.map((c) => (
               <tr key={c.id}>
-                <td><div className="cell-name"><Avatar name={c.name || c.wa_id || '?'} size={30} /><span>{c.name || '—'}<small>{c.email}</small></span></div></td>
-                <td>{c.wa_id ? `+${c.wa_id}` : <span className="muted">username only</span>}</td>
+                <td><div className="cell-name"><Avatar name={c.name || c.wa_id || '?'} size={34} /><span><strong>{c.name || '—'}</strong><small>{c.email}</small></span></div></td>
+                <td>{c.wa_id ? `+${c.wa_id}` : <span className="muted">Username only</span>}</td>
                 <td>{c.tags.map((t) => <span className="tagchip" key={t}>{t}</span>)}</td>
-                <td>{c.opted_out ? <span className="pill bad">Opted out</span> : <span className="pill ok">Ok</span>}</td>
+                <td>{c.opted_out ? <span className="pill bad">Opted Out</span> : <span className="pill ok">Subscribed</span>}</td>
                 <td className="acts">
-                  <button className="btn small" onClick={() => open(c)} disabled={!c.wa_id}>Message</button>
-                  <button className="icon-btn" onClick={() => setEdit({ ...c, phone: c.wa_id || '' })} title="Edit"><Icon name="edit" size={16} /></button>
-                  <button className="icon-btn" onClick={() => del(c)} title="Delete"><Icon name="trash" size={16} /></button>
+                  <div className="acts-group">
+                    <button className="act-msg" onClick={() => open(c)} disabled={!c.wa_id}><Icon name="chat" size={14} /> Message</button>
+                    <button className="act-btn edit" onClick={() => setEdit({ ...c, phone: c.wa_id || '' })} title="Edit contact" aria-label="Edit contact"><Icon name="edit" size={15} /></button>
+                    <button className="act-btn del" onClick={() => del(c)} title="Delete contact" aria-label="Delete contact"><Icon name="trash" size={15} /></button>
+                  </div>
                 </td>
               </tr>
             ))}
-            {!data.rows.length && <tr><td colSpan="5" className="empty">Koi contact nahi. CSV import karo ya naya banao.</td></tr>}
+            {!data.rows.length && <tr><td colSpan="5" className="empty">No contacts found. Import a CSV or create a new contact.</td></tr>}
           </tbody>
         </table>
       </div>
       {data.pages > 1 && (
         <div className="pager">
-          <button className="btn small" disabled={page <= 1} onClick={() => setPage(page - 1)}>Pichla</button>
-          <span>{page} / {data.pages}</span>
-          <button className="btn small" disabled={page >= data.pages} onClick={() => setPage(page + 1)}>Agla</button>
+          <button className="btn small" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button>
+          <span>Page {page} of {data.pages}</span>
+          <button className="btn small" disabled={page >= data.pages} onClick={() => setPage(page + 1)}>Next</button>
         </div>
       )}
 
@@ -122,17 +125,17 @@ function ContactForm({ numberId, c, onClose, onSaved }) {
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <form className="modal" onMouseDown={(e) => e.stopPropagation()} onSubmit={save}>
-        <h3>{isNew ? 'Naya contact' : 'Contact edit'}</h3>
-        <label>Phone<input value={f.phone} onChange={set('phone')} disabled={!isNew} required placeholder="9876543210" /></label>
-        <label>Naam<input value={f.name} onChange={set('name')} /></label>
-        <label>Email<input value={f.email} onChange={set('email')} /></label>
-        <label>Tags (comma se alag)<input value={f.tags} onChange={set('tags')} placeholder="vip, delhi" /></label>
-        <label>Notes<textarea rows={3} value={f.notes} onChange={set('notes')} /></label>
+        <h3>{isNew ? 'New Contact' : 'Edit Contact'}</h3>
+        <label>Phone Number<input value={f.phone} onChange={set('phone')} disabled={!isNew} required placeholder="9876543210" /></label>
+        <label>Full Name<input value={f.name} onChange={set('name')} placeholder="John Doe" /></label>
+        <label>Email Address<input value={f.email} onChange={set('email')} placeholder="john@example.com" /></label>
+        <label>Tags (comma separated)<input value={f.tags} onChange={set('tags')} placeholder="vip, delhi" /></label>
+        <label>Notes<textarea rows={3} value={f.notes} onChange={set('notes')} placeholder="Add internal notes…" /></label>
         {!isNew && (
-          <label className="check"><input type="checkbox" checked={f.opted_out} onChange={(e) => setF({ ...f, opted_out: e.target.checked })} /> Broadcast na bhejo (opted out)</label>
+          <label className="check"><input type="checkbox" checked={f.opted_out} onChange={(e) => setF({ ...f, opted_out: e.target.checked })} /> Exclude from broadcasts (Opted Out)</label>
         )}
         {err && <div className="error">{err}</div>}
-        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary">Save</button></div>
+        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary">Save Contact</button></div>
       </form>
     </div>
   );

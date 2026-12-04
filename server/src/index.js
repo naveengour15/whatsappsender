@@ -31,6 +31,7 @@ app.use('/api/contacts', require('./routes/contacts'));
 app.use('/api/users', require('./routes/users'));
 app.use('/api/quick-replies', require('./routes/quickreplies'));
 app.use('/api/broadcasts', require('./routes/broadcasts'));
+app.use('/api/dashboard', require('./routes/dashboard'));
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 

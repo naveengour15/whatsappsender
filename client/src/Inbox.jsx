@@ -27,7 +27,6 @@ export default function Inbox({ numbers, numberId, setNumberId, socket, goNumber
   useEffect(() => { setSel(null); setQ(''); }, [numberId]);
   useEffect(() => { const t = setTimeout(load, 200); return () => clearTimeout(t); }, [load]);
 
-  // Contacts page se "Message" dabane par seedha chat khulti hai
   useEffect(() => {
     if (jump && jump.number_id === numberId) {
       setConvs((l) => [jump, ...l.filter((x) => x.id !== jump.id)]);
@@ -56,28 +55,28 @@ export default function Inbox({ numbers, numberId, setNumberId, socket, goNumber
       <aside className="list-pane">
         <div className="list-head">
           <NumberSwitcher numbers={numbers} activeId={numberId} onChange={setNumberId} onManage={goNumbers} />
-          <button className="icon-btn" title="Naya chat" onClick={() => setShowNew(true)} disabled={!numberId}><Icon name="plus" /></button>
+          <button className="icon-btn" title="New Chat" onClick={() => setShowNew(true)} disabled={!numberId}><Icon name="plus" /></button>
         </div>
         <div className="search">
           <Icon name="search" size={16} />
-          <input placeholder="Naam ya number dhundo" value={q} onChange={(e) => setQ(e.target.value)} />
+          <input placeholder="Search by name or phone" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
         <div className="chips">
-          {[['all', 'Sab'], ['unread', 'Unread'], ['mine', 'Mere']].map(([k, label]) => (
+          {[['all', 'All'], ['unread', 'Unread'], ['mine', 'Mine']].map(([k, label]) => (
             <button key={k} className={filter === k ? 'chip on' : 'chip'} onClick={() => setFilter(k)}>{label}</button>
           ))}
         </div>
         <div className="conv-list">
-          {!numberId && <div className="empty">Pehle ek number add karo.</div>}
-          {numberId && convs.length === 0 && <div className="empty">Is number pe abhi koi chat nahi. Client ka msg aate hi yahan dikhega, ya + se naya chat shuru karo.</div>}
+          {!numberId && <div className="empty">Add a WhatsApp number first to start receiving messages.</div>}
+          {numberId && convs.length === 0 && <div className="empty">No conversations on this number yet. Incoming messages will appear here, or click + to start a new chat.</div>}
           {convs.map((c) => (
             <button key={c.id} className={`conv ${c.id === sel ? 'on' : ''}`} onClick={() => setSel(c.id)}>
               <Avatar name={contactTitle(c)} />
               <span className="conv-body">
                 <span className="conv-top"><strong>{contactTitle(c)}</strong><time>{listTime(c.last_message_at)}</time></span>
                 <span className="conv-bot">
-                  <span className="conv-prev">{c.last_message_text || 'Naya chat'}</span>
-                  {assignee(c) && <span className="assignee" title={`Assigned: ${assignee(c).name}`}>{assignee(c).name.split(' ')[0]}</span>}
+                  <span className="conv-prev">{c.last_message_text || 'New conversation'}</span>
+                  {assignee(c) && <span className="assignee" title={`Assigned to: ${assignee(c).name}`}>{assignee(c).name.split(' ')[0]}</span>}
                   {c.unread_count > 0 && <span className="badge">{c.unread_count}</span>}
                 </span>
               </span>
@@ -90,7 +89,7 @@ export default function Inbox({ numbers, numberId, setNumberId, socket, goNumber
         {current
           ? <Thread key={current.id} conv={current} number={numbers.find((n) => n.id === numberId)} socket={socket} users={users}
               onBack={() => setSel(null)} patchConv={patchConv} onRead={onRead} />
-          : <div className="thread-empty"><Icon name="chat" size={44} /><p>Koi chat chuno.</p><small>Jis number ka inbox upar select hai, reply usi number se jayega.</small></div>}
+          : <div className="thread-empty"><Icon name="chat" size={44} /><p>Select a conversation</p><small>Replies are sent from the currently selected WhatsApp number.</small></div>}
       </section>
 
       {showNew && <NewChat numberId={numberId} number={numbers.find((n) => n.id === numberId)} onClose={() => setShowNew(false)}
@@ -111,12 +110,12 @@ function NewChat({ number, numberId, onClose, onCreated }) {
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <form className="modal" onMouseDown={(e) => e.stopPropagation()} onSubmit={go}>
-        <h3>Naya chat</h3>
-        <p className="muted">Msg <strong>{number?.label}</strong> se jayega.</p>
-        <label>Phone number<input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="9876543210 ya 919876543210" autoFocus required /></label>
-        <label>Naam (optional)<input value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <h3>New Chat</h3>
+        <p className="muted">Messages will be sent from <strong>{number?.label}</strong>.</p>
+        <label>Phone Number<input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="9876543210 or 919876543210" autoFocus required /></label>
+        <label>Name (optional)<input value={name} onChange={(e) => setName(e.target.value)} placeholder="Contact name" /></label>
         {err && <div className="error">{err}</div>}
-        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary">Chat kholo</button></div>
+        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary">Start Chat</button></div>
       </form>
     </div>
   );
@@ -191,22 +190,22 @@ function Thread({ conv, number, socket, users, onBack, patchConv, onRead }) {
   return (
     <div className="thread">
       <header className="thread-head">
-        <button className="icon-btn back" onClick={onBack} aria-label="Wapas"><Icon name="back" /></button>
+        <button className="icon-btn back" onClick={onBack} aria-label="Back"><Icon name="back" /></button>
         <Avatar name={contactTitle(conv)} size={38} />
         <div className="thread-title">
-          <strong>{contactTitle(conv)}{conv.opted_out ? <span className="pill bad optout">Opted out</span> : null}</strong>
-          <small>{conv.wa_id ? `+${conv.wa_id}` : 'Phone number nahi mila (username)'} · {number?.label}</small>
+          <strong>{contactTitle(conv)}{conv.opted_out ? <span className="pill bad optout">Opted Out</span> : null}</strong>
+          <small>{conv.wa_id ? `+${conv.wa_id}` : 'No phone number (username)'} · {number?.label}</small>
         </div>
-        <select className="assign" value={conv.assigned_to || ''} onChange={assign} title="Chat kisko assign hai" aria-label="Assign">
+        <select className="assign" value={conv.assigned_to || ''} onChange={assign} title="Assigned agent" aria-label="Assign conversation">
           <option value="">Unassigned</option>
           {users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
         </select>
-        <span className={`pill ${open ? 'ok' : 'warn'}`}>{open ? 'Reply window khuli' : 'Window band'}</span>
+        <span className={`pill ${open ? 'ok' : 'warn'}`}>{open ? '24h Window Open' : 'Window Closed'}</span>
       </header>
 
       <div className="msgs" ref={boxRef}>
-        {more && <button className="btn small center" onClick={older}>Purane msg dekho</button>}
-        {loading && <div className="empty">Load ho raha hai…</div>}
+        {more && <button className="btn small center" onClick={older}>Load older messages</button>}
+        {loading && <div className="empty">Loading messages…</div>}
         {msgs.map((m) => {
           const day = dayLabel(m.created_at);
           const head = day !== lastDay ? day : null;
@@ -225,7 +224,7 @@ function Thread({ conv, number, socket, users, onBack, patchConv, onRead }) {
   );
 }
 
-const snippet = (m) => m.body || ({ image: '📷 Photo', video: '🎥 Video', audio: '🎤 Audio', document: '📄 Document', sticker: 'Sticker' }[m.type] || '');
+const snippet = (m) => m.body || ({ image: 'Photo', video: 'Video', audio: 'Audio', document: 'Document', sticker: 'Sticker' }[m.type] || '');
 
 function Bubble({ m, canReply, onReply }) {
   const out = m.direction === 'out';
@@ -233,7 +232,7 @@ function Bubble({ m, canReply, onReply }) {
   const quoted = m.reply_to_wamid && (m.reply_body || m.reply_type);
   return (
     <div className={`bubble ${out ? 'out' : 'in'} ${m.status === 'failed' ? 'failed' : ''}`}>
-      {canReply && <button className="reply-btn" onClick={onReply} title="Is msg ka reply karo" aria-label="Reply"><Icon name="reply" size={15} /></button>}
+      {canReply && <button className="reply-btn" onClick={onReply} title="Reply to this message" aria-label="Reply"><Icon name="reply" size={15} /></button>}
       {quoted && <div className="quote">{snippet({ body: m.reply_body, type: m.reply_type })}</div>}
       {src && m.type === 'image' && <a href={src} target="_blank" rel="noreferrer"><img className="media" src={src} alt={m.filename || 'image'} loading="lazy" /></a>}
       {src && m.type === 'sticker' && <img className="media sticker" src={src} alt="sticker" loading="lazy" />}
@@ -283,12 +282,12 @@ function Composer({ conv, number, open, replyTo, clearReply, onSent }) {
     <div className="composer">
       {!open && (
         <div className="tpl-note">
-          24 ghante se client ka koi msg nahi aaya, isliye abhi sirf approved template bhej sakte ho.
-          <button className="btn small primary" onClick={() => setShowTpl(true)}>Template chuno</button>
+          No customer reply in the last 24 hours. Only approved templates can be sent right now.
+          <button className="btn small primary" onClick={() => setShowTpl(true)}>Choose Template</button>
         </div>
       )}
-      {replyTo && <div className="attached reply"><span>↩ {snippet(replyTo) || 'Message'}</span><button className="icon-btn" onClick={clearReply} aria-label="Reply hatao"><Icon name="close" size={16} /></button></div>}
-      {file && <div className="attached"><Icon name="file" size={16} /><span>{file.name}</span><button className="icon-btn" onClick={() => setFile(null)} aria-label="Hatao"><Icon name="close" size={16} /></button></div>}
+      {replyTo && <div className="attached reply"><span>↩ {snippet(replyTo) || 'Message'}</span><button className="icon-btn" onClick={clearReply} aria-label="Remove reply"><Icon name="close" size={16} /></button></div>}
+      {file && <div className="attached"><Icon name="file" size={16} /><span>{file.name}</span><button className="icon-btn" onClick={() => setFile(null)} aria-label="Remove attachment"><Icon name="close" size={16} /></button></div>}
       {err && <div className="error">{err}</div>}
       {matches.length > 0 && (
         <div className="quick-pop">
@@ -297,13 +296,13 @@ function Composer({ conv, number, open, replyTo, clearReply, onSent }) {
       )}
       <div className="compose-row">
         <input ref={fileRef} type="file" hidden onChange={(e) => { setFile(e.target.files[0] || null); e.target.value = ''; }} />
-        <button className="icon-btn" title="File jodo" onClick={() => fileRef.current.click()} disabled={!open}><Icon name="clip" /></button>
-        <button className="icon-btn" title="Template bhejo" onClick={() => setShowTpl(true)}><Icon name="template" /></button>
+        <button className="icon-btn" title="Attach file" onClick={() => fileRef.current.click()} disabled={!open}><Icon name="clip" /></button>
+        <button className="icon-btn" title="Send template" onClick={() => setShowTpl(true)}><Icon name="template" /></button>
         <textarea rows={1} value={txt} disabled={!open}
-          placeholder={open ? `${number?.label || ''} se reply likho  ( / se quick reply )` : 'Window band hai, template bhejo'}
+          placeholder={open ? `Reply as ${number?.label || 'business'} (type / for quick replies)` : '24h window closed — send an approved template'}
           onChange={(e) => setTxt(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
-        <button className="send-btn" onClick={send} disabled={busy || !open || (!txt.trim() && !file)} aria-label="Bhejo"><Icon name="send" /></button>
+        <button className="send-btn" onClick={send} disabled={busy || !open || (!txt.trim() && !file)} aria-label="Send message"><Icon name="send" /></button>
       </div>
       {showTpl && <TemplatePicker conv={conv} number={number} onClose={() => setShowTpl(false)} onSent={(m) => { onSent(m); setShowTpl(false); }} />}
     </div>

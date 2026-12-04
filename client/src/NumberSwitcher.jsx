@@ -13,14 +13,14 @@ export default function NumberSwitcher({ numbers, activeId, onChange, onManage }
   }, []);
 
   if (!numbers.length) {
-    return <button className="switcher empty" onClick={onManage}>Pehla number add karo</button>;
+    return <button className="switcher empty" onClick={onManage}>Add your first number</button>;
   }
 
   return (
     <div className="switcher-wrap" ref={ref}>
       <button className="switcher" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="switcher-text">
-          <strong>{active?.label || 'Number chuno'}</strong>
+          <strong>{active?.label || 'Select number'}</strong>
           <small>{active?.display_phone || active?.phone_number_id}</small>
         </span>
         <Icon name="down" size={18} />
@@ -33,13 +33,13 @@ export default function NumberSwitcher({ numbers, activeId, onChange, onManage }
               onClick={() => { onChange(n.id); setOpen(false); }}>
               <span className="switcher-text">
                 <strong>{n.label}</strong>
-                <small>{n.display_phone || n.phone_number_id}{!n.is_active ? ' · band' : ''}</small>
+                <small>{n.display_phone || n.phone_number_id}{!n.is_active ? ' · Inactive' : ''}</small>
               </span>
               {n.unread > 0 && <span className="badge">{n.unread}</span>}
             </button>
           ))}
           <button className="switcher-item manage" onClick={() => { setOpen(false); onManage(); }}>
-            <Icon name="numbers" size={16} /> Numbers manage karo
+            <Icon name="numbers" size={16} /> Manage Numbers
           </button>
         </div>
       )}

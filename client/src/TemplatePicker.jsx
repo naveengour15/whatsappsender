@@ -31,14 +31,14 @@ export default function TemplatePicker({ conv, number, onClose, onSent }) {
   return (
     <div className="modal-back" onMouseDown={onClose}>
       <form className="modal wide" onMouseDown={(e) => e.stopPropagation()} onSubmit={send}>
-        <h3>Template bhejo</h3>
-        <p className="muted"><strong>{number?.label}</strong> se jayega.</p>
-        {list === null && !err && <div className="empty">Load ho raha hai…</div>}
-        {list && list.length === 0 && <div className="notice bad">Is number ke liye koi approved template nahi mila. Templates page pe jaake "Meta se sync karo" dabao.</div>}
+        <h3>Send Template</h3>
+        <p className="muted">Will be sent from <strong>{number?.label}</strong>.</p>
+        {list === null && !err && <div className="empty">Loading templates…</div>}
+        {list && list.length === 0 && <div className="notice bad">No approved templates found for this number. Sync templates from the Templates page first.</div>}
         {list && list.length > 0 && (
           <label>Template
             <select value={tid} onChange={(e) => setTid(e.target.value)} required>
-              <option value="">Chuno…</option>
+              <option value="">Select a template…</option>
               {list.map((x) => <option key={x.id} value={x.id}>{x.name} ({x.language})</option>)}
             </select>
           </label>
@@ -53,11 +53,11 @@ export default function TemplatePicker({ conv, number, onClose, onSent }) {
                 <input value={p} onChange={(e) => setParams(params.map((x, j) => (j === i ? e.target.value : x)))} required />
               </label>
             ))}
-            {needsMedia && <label>{t.header_format.toLowerCase()} ka public URL (header)<input value={media} onChange={(e) => setMedia(e.target.value)} placeholder="https://…" required /></label>}
+            {needsMedia && <label>Public {t.header_format.toLowerCase()} URL (Header)<input value={media} onChange={(e) => setMedia(e.target.value)} placeholder="https://…" required /></label>}
           </>
         )}
         {err && <div className="error">{err}</div>}
-        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!t || busy}>{busy ? '…' : 'Bhejo'}</button></div>
+        <div className="row-end"><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!t || busy}>{busy ? 'Sending…' : 'Send Template'}</button></div>
       </form>
     </div>
   );
