@@ -34,12 +34,19 @@ export default function Dashboard({
 
   useEffect(() => {
     if (!socket) return undefined;
-    const refresh = () => load();
+    let timer = null;
+    const refresh = () => {
+      clearTimeout(timer);
+      timer = setTimeout(load, 2500);
+    };
     socket.on('message:new', refresh);
     socket.on('message:status', refresh);
+    socket.on('broadcast:progress', refresh);
     return () => {
+      clearTimeout(timer);
       socket.off('message:new', refresh);
       socket.off('message:status', refresh);
+      socket.off('broadcast:progress', refresh);
     };
   }, [socket, load]);
 

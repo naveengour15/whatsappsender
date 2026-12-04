@@ -1,114 +1,432 @@
 const express = require('express');
+const multer = require('multer');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const XLSX = require('xlsx');
 const pool = require('../db');
 const { requireAuth } = require('../lib/auth');
-const { renderTemplate } = require('../lib/conversations');
+const { normalizePhone, renderTemplate } = require('../lib/conversations');
+const { emitProgress } = require('../lib/broadcastRunner');
 
 const router = express.Router();
 router.use(requireAuth);
 
-const COUNTS = `(SELECT COUNT(*) FROM broadcast_recipients r WHERE r.broadcast_id=b.id) AS total,
-  (SELECT COUNT(*) FROM broadcast_recipients r WHERE r.broadcast_id=b.id AND r.status IN ('sent','delivered','read')) AS sent,
-  (SELECT COUNT(*) FROM broadcast_recipients r WHERE r.broadcast_id=b.id AND r.status IN ('delivered','read')) AS delivered,
-  (SELECT COUNT(*) FROM broadcast_recipients r WHERE r.broadcast_id=b.id AND r.status='read') AS read_count,
-  (SELECT COUNT(*) FROM broadcast_recipients r WHERE r.broadcast_id=b.id AND r.status='failed') AS failed`;
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const TMP_DIR = path.join(os.tmpdir(), 'fsr-wa-uploads');
+if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 
-const nums = (r) => ({ ...r, total: +r.total, sent: +r.sent, delivered: +r.delivered, read_count: +r.read_count, failed: +r.failed });
+function cleanupOldUploads() {
+  try {
+    const cutoff = Date.now() - 3600 * 1000;
+    for (const f of fs.readdirSync(TMP_DIR)) {
+      const fp = path.join(TMP_DIR, f);
+      const st = fs.statSync(fp);
+      if (st.mtimeMs < cutoff) fs.unlinkSync(fp);
+    }
+  } catch { /* ignore */ }
+}
 
-async function audience(numberId, a = {}) {
-  const where = ['c.number_id=?', 'c.opted_out=0', 'c.wa_id IS NOT NULL']; const vals = [numberId];
+function saveTempUpload(payload) {
+  cleanupOldUploads();
+  const id = crypto.randomBytes(12).toString('hex');
+  fs.writeFileSync(path.join(TMP_DIR, `${id}.json`), JSON.stringify(payload));
+  return id;
+}
+
+function readTempUpload(id) {
+  if (!id || !/^[0-9a-f]{24}$/.test(String(id))) return null;
+  const fp = path.join(TMP_DIR, `${id}.json`);
+  if (!fs.existsSync(fp)) return null;
+  return JSON.parse(fs.readFileSync(fp, 'utf8'));
+}
+
+function deleteTempUpload(id) {
+  if (!id || !/^[0-9a-f]{24}$/.test(String(id))) return;
+  try { fs.unlinkSync(path.join(TMP_DIR, `${id}.json`)); } catch { /* ignore */ }
+}
+
+function toNumbers(r) {
+  return {
+    ...r,
+    total: Number(r.total || 0),
+    sent: Number(r.sent || 0),
+    delivered: Number(r.delivered || 0),
+    read_count: Number(r.read_count || 0),
+    failed: Number(r.failed || 0),
+    pending: Number(r.pending || 0),
+    batch_size: Number(r.batch_size || 50),
+    batch_delay_sec: Number(r.batch_delay_sec ?? 15),
+    msg_delay_ms: Number(r.msg_delay_ms || 300),
+    total_batches: Number(r.total_batches || 1),
+    batches_completed: Number(r.batches_completed || 0),
+  };
+}
+
+const AGG_SQL = `SELECT b.*,
+  COUNT(r.id) AS total,
+  COALESCE(SUM(r.status IN ('sent','delivered','read')), 0) AS sent,
+  COALESCE(SUM(r.status IN ('delivered','read')), 0) AS delivered,
+  COALESCE(SUM(r.status='read'), 0) AS read_count,
+  COALESCE(SUM(r.status='failed'), 0) AS failed,
+  COALESCE(SUM(r.status='pending'), 0) AS pending
+  FROM broadcasts b
+  LEFT JOIN broadcast_recipients r ON r.broadcast_id = b.id`;
+
+async function contactsAudience(numberId, a = {}) {
+  const where = ['c.number_id=?', 'c.opted_out=0', 'c.wa_id IS NOT NULL'];
+  const vals = [numberId];
   if (a.mode === 'tags' && a.tags?.length) {
     where.push(`EXISTS (SELECT 1 FROM contact_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id=c.id AND t.name IN (${a.tags.map(() => '?').join(',')}))`);
     vals.push(...a.tags);
   } else if (a.mode === 'ids') {
     if (!a.ids?.length) return [];
-    where.push(`c.id IN (${a.ids.map(() => '?').join(',')})`); vals.push(...a.ids);
+    where.push(`c.id IN (${a.ids.map(() => '?').join(',')})`);
+    vals.push(...a.ids);
   }
-  const [rows] = await pool.query(`SELECT c.id, c.wa_id, c.name, c.email FROM contacts c WHERE ${where.join(' AND ')} ORDER BY c.id LIMIT 5000`, vals);
+  const [rows] = await pool.query(`SELECT c.id, c.wa_id, c.name, c.email FROM contacts c WHERE ${where.join(' AND ')} ORDER BY c.id LIMIT 10000`, vals);
   return rows;
 }
 
-router.post('/audience-count', async (req, res) => {
-  const rows = await audience(req.body?.number_id, req.body?.audience);
-  res.json({ count: rows.length });
-});
+async function prepareExcelRecipients(numberId, uploadData, phoneCol, nameCol) {
+  const [optRows] = await pool.query('SELECT wa_id FROM contacts WHERE number_id=? AND opted_out=1 AND wa_id IS NOT NULL', [numberId]);
+  const optedOut = new Set(optRows.map((x) => x.wa_id));
+  const seen = new Set();
 
-router.get('/', async (req, res) => {
-  const { number_id } = req.query;
-  if (!number_id) return res.status(400).json({ error: 'number_id chahiye' });
-  const [rows] = await pool.query(`SELECT b.*, ${COUNTS} FROM broadcasts b WHERE b.number_id=? ORDER BY b.id DESC LIMIT 100`, [number_id]);
-  res.json(rows.map(nums));
-});
+  const valid = [];
+  let invalid = 0;
+  let duplicates = 0;
+  let optedOutCount = 0;
 
-router.get('/:id', async (req, res) => {
-  const [[b]] = await pool.query(`SELECT b.*, ${COUNTS} FROM broadcasts b WHERE b.id=?`, [req.params.id]);
-  if (!b) return res.status(404).json({ error: 'Broadcast nahi mila' });
-  const st = req.query.status;
-  const [recips] = await pool.query(
-    `SELECT id, phone, name, status, error_text, sent_at FROM broadcast_recipients WHERE broadcast_id=? ${st ? 'AND status=?' : ''} ORDER BY id LIMIT 300`,
-    st ? [b.id, st] : [b.id]);
-  res.json({ broadcast: nums(b), recipients: recips });
-});
-
-router.post('/', async (req, res) => {
-  const { number_id, name, template_id, audience: aud, vars, header_media_url, scheduled_at } = req.body || {};
-  if (!number_id || !name || !template_id) return res.status(400).json({ error: 'Naam, number aur template chahiye' });
-  const [[t]] = await pool.query('SELECT * FROM templates WHERE id=? AND number_id=?', [template_id, number_id]);
-  if (!t) return res.status(404).json({ error: 'Template nahi mila' });
-  if (t.status !== 'APPROVED') return res.status(400).json({ error: `Template approved nahi hai (${t.status})` });
-  const fmt = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(t.header_format) ? t.header_format : null;
-  if (fmt && !header_media_url) return res.status(400).json({ error: `Header ke liye ${fmt.toLowerCase()} ka public URL chahiye` });
-  const mapping = Array.isArray(vars) ? vars : [];
-  if (mapping.length < t.var_count) return res.status(400).json({ error: `Template me ${t.var_count} variable hain, sabka source chuno` });
-  for (const v of mapping.slice(0, t.var_count)) {
-    if (v.type === 'text' && !String(v.value || '').trim()) return res.status(400).json({ error: 'Fixed text wale variable ki value bharo' });
+  for (const row of uploadData.rows) {
+    const rawPhone = row[phoneCol];
+    const phone = normalizePhone(rawPhone);
+    if (!phone || phone.length < 10 || phone.length > 15) { invalid++; continue; }
+    if (seen.has(phone)) { duplicates++; continue; }
+    seen.add(phone);
+    if (optedOut.has(phone)) { optedOutCount++; continue; }
+    const name = nameCol ? String(row[nameCol] || '').trim() || null : null;
+    valid.push({ phone, name, row });
   }
+  return { valid, invalid, duplicates, optedOutCount };
+}
 
-  const contacts = await audience(number_id, aud);
-  if (!contacts.length) return res.status(400).json({ error: 'Is audience me koi contact nahi mila (opted-out hata diye jate hain)' });
+// Parse uploaded Excel (.xlsx, .xls) or CSV file
+router.post('/parse-file', upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Please upload an Excel (.xlsx/.xls) or CSV file.' });
+  try {
+    const wb = XLSX.read(req.file.buffer, { type: 'buffer', raw: false });
+    const firstSheet = wb.SheetNames[0];
+    if (!firstSheet) return res.status(400).json({ error: 'No sheet found in the uploaded file.' });
+    const rawRows = XLSX.utils.sheet_to_json(wb.Sheets[firstSheet], { defval: '', raw: false });
+    const rows = rawRows
+      .map((r) => {
+        const clean = {};
+        for (const [k, v] of Object.entries(r)) {
+          const key = String(k || '').trim();
+          if (key && !key.startsWith('__EMPTY')) clean[key] = String(v ?? '').trim();
+        }
+        return clean;
+      })
+      .filter((r) => Object.values(r).some((v) => v !== ''));
 
-  const when = scheduled_at ? new Date(scheduled_at) : null;
-  const future = when && when.getTime() > Date.now() + 30000;
-  const [r] = await pool.query(
-    `INSERT INTO broadcasts (number_id, name, template_name, language, body_text, header_media_url, status, scheduled_at, created_by)
-     VALUES (?,?,?,?,?,?,?,?,?)`,
-    [number_id, String(name).trim(), t.name, t.language, t.body_text, fmt ? header_media_url : null, future ? 'scheduled' : 'running', future ? when : null, req.user.id]);
+    if (!rows.length) return res.status(400).json({ error: 'The uploaded file has no data rows.' });
+    if (rows.length > 15000) return res.status(400).json({ error: 'Maximum 15,000 rows per upload are supported.' });
 
-  const rows = contacts.map((c) => {
-    const params = mapping.slice(0, t.var_count).map((v) => {
-      if (v.type === 'text') return String(v.value).trim();
-      if (v.field === 'phone') return c.wa_id;
-      if (v.field === 'email') return c.email || '';
-      return c.name || c.wa_id; // name na ho to number
+    const columns = Array.from(new Set(rows.flatMap((r) => Object.keys(r))));
+    const detectedPhone = columns.find((c) => /^(phone|mobile|whatsapp|number|mob|tel|contact|wa_id|phone.?number|mobile.?number)$/i.test(c))
+      || columns.find((c) => /(phone|mobile|whatsapp|number|mob|tel)/i.test(c))
+      || columns[0] || '';
+    const detectedName = columns.find((c) => /^(name|full.?name|customer|client|contact.?name)$/i.test(c))
+      || columns.find((c) => /(name|customer|client)/i.test(c))
+      || '';
+
+    const uploadId = saveTempUpload({ filename: req.file.originalname, columns, rows });
+    res.json({
+      upload_id: uploadId,
+      filename: req.file.originalname,
+      columns,
+      total_rows: rows.length,
+      detected_phone_col: detectedPhone,
+      detected_name_col: detectedName,
+      preview: rows.slice(0, 5),
     });
-    return [r.insertId, c.id, c.wa_id, c.name, JSON.stringify(params)];
-  });
-  for (let i = 0; i < rows.length; i += 500) {
-    await pool.query('INSERT INTO broadcast_recipients (broadcast_id, contact_id, phone, name, params_json) VALUES ?', [rows.slice(i, i + 500)]);
+  } catch (e) {
+    res.status(400).json({ error: `Could not read file: ${e.message}` });
   }
-  res.json({ id: r.insertId, total: rows.length, sample: renderTemplate(t.body_text, JSON.parse(rows[0][4])) });
 });
 
-const setStatus = (to, from) => async (req, res) => {
-  const [r] = await pool.query(`UPDATE broadcasts SET status=? WHERE id=? AND status IN (${from.map(() => '?').join(',')})`, [to, req.params.id, ...from]);
-  if (!r.affectedRows) return res.status(400).json({ error: 'Is halat me ye nahi ho sakta' });
-  if (to === 'cancelled') await pool.query(`UPDATE broadcasts SET finished_at=? WHERE id=?`, [new Date(), req.params.id]);
-  res.json({ ok: true });
+// Preview validated Excel count (excluding invalid, duplicate, opted-out)
+router.post('/preview-excel', async (req, res, next) => {
+  try {
+    const { number_id, upload_id, phone_col, name_col } = req.body || {};
+    const uploadData = readTempUpload(upload_id);
+    if (!uploadData) return res.status(400).json({ error: 'Uploaded file expired. Please upload again.' });
+    if (!phone_col) return res.status(400).json({ error: 'Select the phone number column.' });
+    const stats = await prepareExcelRecipients(number_id, uploadData, phone_col, name_col);
+    res.json({
+      valid: stats.valid.length,
+      invalid: stats.invalid,
+      duplicates: stats.duplicates,
+      opted_out: stats.optedOutCount,
+      sample_row: stats.valid[0]?.row || null,
+    });
+  } catch (e) { next(e); }
+});
+
+router.post('/audience-count', async (req, res, next) => {
+  try {
+    const rows = await contactsAudience(req.body?.number_id, req.body?.audience);
+    res.json({ count: rows.length });
+  } catch (e) { next(e); }
+});
+
+// List broadcast campaign history (single optimized aggregate query)
+router.get('/', async (req, res, next) => {
+  try {
+    const { number_id } = req.query;
+    if (!number_id) return res.status(400).json({ error: 'number_id is required' });
+    const [rows] = await pool.query(
+      `${AGG_SQL} WHERE b.number_id=? GROUP BY b.id ORDER BY b.id DESC LIMIT 100`,
+      [number_id]
+    );
+    res.json(rows.map(toNumbers));
+  } catch (e) { next(e); }
+});
+
+// Campaign detail + paginated/filtered recipient history
+router.get('/:id', async (req, res, next) => {
+  try {
+    const [[b]] = await pool.query(`${AGG_SQL} WHERE b.id=? GROUP BY b.id`, [req.params.id]);
+    if (!b) return res.status(404).json({ error: 'Broadcast not found' });
+
+    const where = ['broadcast_id=?'];
+    const vals = [b.id];
+    if (req.query.status) { where.push('status=?'); vals.push(req.query.status); }
+    if (req.query.batch) { where.push('batch_no=?'); vals.push(Number(req.query.batch)); }
+    if (req.query.q) {
+      const like = `%${req.query.q.trim()}%`;
+      where.push('(phone LIKE ? OR name LIKE ?)');
+      vals.push(like, like);
+    }
+
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = 100;
+    const offset = (page - 1) * limit;
+
+    const [[{ c: filteredTotal }]] = await pool.query(
+      `SELECT COUNT(*) c FROM broadcast_recipients WHERE ${where.join(' AND ')}`,
+      vals
+    );
+    const [recips] = await pool.query(
+      `SELECT id, phone, name, batch_no, status, error_text, sent_at
+       FROM broadcast_recipients
+       WHERE ${where.join(' AND ')}
+       ORDER BY batch_no ASC, id ASC
+       LIMIT ? OFFSET ?`,
+      [...vals, limit, offset]
+    );
+
+    res.json({
+      broadcast: toNumbers(b),
+      recipients: recips,
+      filtered_total: Number(filteredTotal || 0),
+      page,
+      pages: Math.max(1, Math.ceil(Number(filteredTotal || 0) / limit)),
+    });
+  } catch (e) { next(e); }
+});
+
+// Export campaign recipient report as CSV
+router.get('/:id/export', async (req, res, next) => {
+  try {
+    const [[b]] = await pool.query('SELECT id, name FROM broadcasts WHERE id=?', [req.params.id]);
+    if (!b) return res.status(404).json({ error: 'Broadcast not found' });
+    const [rows] = await pool.query(
+      'SELECT batch_no, name, phone, status, sent_at, error_text FROM broadcast_recipients WHERE broadcast_id=? ORDER BY batch_no, id',
+      [b.id]
+    );
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const lines = ['Batch,Name,Phone,Status,Sent At,Error'];
+    for (const r of rows) {
+      lines.push([r.batch_no, r.name || '', `+${r.phone}`, r.status, r.sent_at ? new Date(r.sent_at).toISOString() : '', r.error_text || ''].map(esc).join(','));
+    }
+    const safeName = String(b.name || 'broadcast').replace(/[^a-z0-9_-]+/gi, '_').slice(0, 50);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}_report.csv"`);
+    res.send(lines.join('\r\n'));
+  } catch (e) { next(e); }
+});
+
+// Create & launch/schedule a broadcast (supports Excel upload OR Contacts + Batch size/delay)
+router.post('/', async (req, res, next) => {
+  try {
+    const {
+      number_id,
+      name,
+      template_id,
+      source_type = 'contacts', // 'excel' | 'contacts'
+      upload_id,
+      phone_col,
+      name_col,
+      audience: aud,
+      vars,
+      header_media_url,
+      batch_size,
+      batch_delay_sec,
+      msg_delay_ms,
+      scheduled_at,
+    } = req.body || {};
+
+    if (!number_id || !name || !template_id) {
+      return res.status(400).json({ error: 'Campaign name, WhatsApp number, and template are required.' });
+    }
+
+    const [[t]] = await pool.query('SELECT * FROM templates WHERE id=? AND number_id=?', [template_id, number_id]);
+    if (!t) return res.status(404).json({ error: 'Template not found.' });
+    if (t.status !== 'APPROVED') return res.status(400).json({ error: `Template is not approved (${t.status}).` });
+
+    const fmt = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(t.header_format) ? t.header_format : null;
+    if (fmt && !header_media_url) {
+      return res.status(400).json({ error: `Header requires a public ${fmt.toLowerCase()} URL.` });
+    }
+
+    const mapping = Array.isArray(vars) ? vars : [];
+    if (mapping.length < t.var_count) {
+      return res.status(400).json({ error: `This template requires ${t.var_count} variable(s). Please map all variables.` });
+    }
+    for (const v of mapping.slice(0, t.var_count)) {
+      if (v.type === 'text' && !String(v.value || '').trim()) {
+        return res.status(400).json({ error: 'Please enter custom text for all custom variables.' });
+      }
+      if (v.type === 'column' && !String(v.column || '').trim()) {
+        return res.status(400).json({ error: 'Please select an Excel column for each mapped variable.' });
+      }
+    }
+
+    const batchSize = Math.max(1, Math.min(500, Number(batch_size || 50)));
+    const batchDelaySec = Math.max(0, Math.min(3600, Number(batch_delay_sec ?? 15)));
+    const msgDelayMs = Math.max(150, Math.min(5000, Number(msg_delay_ms || 300)));
+
+    let preparedRows = [];
+    let sourceFilename = null;
+
+    if (source_type === 'excel') {
+      const uploadData = readTempUpload(upload_id);
+      if (!uploadData) return res.status(400).json({ error: 'Uploaded file expired. Please upload the Excel/CSV file again.' });
+      if (!phone_col) return res.status(400).json({ error: 'Please select the phone number column.' });
+      sourceFilename = uploadData.filename;
+      const { valid } = await prepareExcelRecipients(number_id, uploadData, phone_col, name_col);
+      if (!valid.length) {
+        return res.status(400).json({ error: 'No valid phone numbers found in the uploaded file (invalid/opted-out rows were skipped).' });
+      }
+      preparedRows = valid.map((item, idx) => {
+        const params = mapping.slice(0, t.var_count).map((v) => {
+          if (v.type === 'text') return String(v.value).trim();
+          const val = String(item.row[v.column] ?? '').trim();
+          return val || item.name || item.phone;
+        });
+        return { contactId: null, phone: item.phone, name: item.name, params, batchNo: Math.floor(idx / batchSize) + 1 };
+      });
+    } else {
+      const contacts = await contactsAudience(number_id, aud);
+      if (!contacts.length) {
+        return res.status(400).json({ error: 'No eligible contacts found in this audience (opted-out contacts are excluded).' });
+      }
+      preparedRows = contacts.map((c, idx) => {
+        const params = mapping.slice(0, t.var_count).map((v) => {
+          if (v.type === 'text') return String(v.value).trim();
+          if (v.field === 'phone') return c.wa_id;
+          if (v.field === 'email') return c.email || '';
+          return c.name || c.wa_id;
+        });
+        return { contactId: c.id, phone: c.wa_id, name: c.name, params, batchNo: Math.floor(idx / batchSize) + 1 };
+      });
+    }
+
+    const totalBatches = Math.max(1, Math.ceil(preparedRows.length / batchSize));
+    const when = scheduled_at ? new Date(scheduled_at) : null;
+    const future = when && when.getTime() > Date.now() + 30000;
+
+    const [r] = await pool.query(
+      `INSERT INTO broadcasts
+       (number_id, name, template_name, language, body_text, header_media_url, status,
+        batch_size, batch_delay_sec, msg_delay_ms, total_batches, batches_completed,
+        source_type, source_filename, scheduled_at, created_by)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [
+        number_id, String(name).trim(), t.name, t.language, t.body_text, fmt ? header_media_url : null,
+        future ? 'scheduled' : 'running',
+        batchSize, batchDelaySec, msgDelayMs, totalBatches, 0,
+        source_type === 'excel' ? 'excel' : 'contacts', sourceFilename,
+        future ? when : null, req.user.id,
+      ]
+    );
+
+    const insertValues = preparedRows.map((x) => [
+      r.insertId, x.contactId, x.phone, x.name, JSON.stringify(x.params), x.batchNo,
+    ]);
+    for (let i = 0; i < insertValues.length; i += 500) {
+      await pool.query(
+        'INSERT INTO broadcast_recipients (broadcast_id, contact_id, phone, name, params_json, batch_no) VALUES ?',
+        [insertValues.slice(i, i + 500)]
+      );
+    }
+
+    if (source_type === 'excel' && upload_id) deleteTempUpload(upload_id);
+    emitProgress(req.app.get('io'), r.insertId);
+
+    res.json({
+      id: r.insertId,
+      total: insertValues.length,
+      total_batches: totalBatches,
+      sample: renderTemplate(t.body_text, preparedRows[0].params),
+    });
+  } catch (e) { next(e); }
+});
+
+const setStatus = (to, from) => async (req, res, next) => {
+  try {
+    const [r] = await pool.query(
+      `UPDATE broadcasts SET status=?, next_batch_at=NULL WHERE id=? AND status IN (${from.map(() => '?').join(',')})`,
+      [to, req.params.id, ...from]
+    );
+    if (!r.affectedRows) return res.status(400).json({ error: 'Cannot perform this action in the current status.' });
+    if (to === 'cancelled') await pool.query(`UPDATE broadcasts SET finished_at=NOW() WHERE id=?`, [req.params.id]);
+    emitProgress(req.app.get('io'), Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) { next(e); }
 };
+
 router.post('/:id/pause', setStatus('paused', ['running', 'scheduled']));
 router.post('/:id/resume', setStatus('running', ['paused']));
 router.post('/:id/cancel', setStatus('cancelled', ['running', 'scheduled', 'paused']));
 
-router.post('/:id/retry-failed', async (req, res) => {
-  const [r] = await pool.query(`UPDATE broadcast_recipients SET status='pending', error_text=NULL WHERE broadcast_id=? AND status='failed'`, [req.params.id]);
-  if (r.affectedRows) await pool.query(`UPDATE broadcasts SET status='running', finished_at=NULL WHERE id=? AND status IN ('done','paused')`, [req.params.id]);
-  res.json({ retried: r.affectedRows });
+router.post('/:id/retry-failed', async (req, res, next) => {
+  try {
+    const [r] = await pool.query(
+      `UPDATE broadcast_recipients SET status='pending', error_text=NULL WHERE broadcast_id=? AND status='failed'`,
+      [req.params.id]
+    );
+    if (r.affectedRows) {
+      await pool.query(
+        `UPDATE broadcasts SET status='running', next_batch_at=NULL, finished_at=NULL WHERE id=? AND status IN ('done','paused')`,
+        [req.params.id]
+      );
+      emitProgress(req.app.get('io'), Number(req.params.id));
+    }
+    res.json({ retried: r.affectedRows });
+  } catch (e) { next(e); }
 });
 
-router.delete('/:id', async (req, res) => {
-  const [[b]] = await pool.query('SELECT status FROM broadcasts WHERE id=?', [req.params.id]);
-  if (b?.status === 'running') return res.status(400).json({ error: 'Chal rahe broadcast ko pehle pause ya cancel karo' });
-  await pool.query('DELETE FROM broadcasts WHERE id=?', [req.params.id]);
-  res.json({ ok: true });
+router.delete('/:id', async (req, res, next) => {
+  try {
+    const [[b]] = await pool.query('SELECT status FROM broadcasts WHERE id=?', [req.params.id]);
+    if (b?.status === 'running') return res.status(400).json({ error: 'Pause or cancel the running broadcast before deleting it.' });
+    await pool.query('DELETE FROM broadcasts WHERE id=?', [req.params.id]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
 });
 
 module.exports = router;

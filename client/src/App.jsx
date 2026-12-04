@@ -313,7 +313,7 @@ function Shell({ user, onLogout }) {
             goNumbers={() => go('numbers')} jump={jump} onJumpDone={() => setJump(null)} onRead={refreshNumbers} />}
           {page === 'contacts' && <Contacts numberId={numberId} number={number} onOpenChat={openChat} />}
           {page === 'templates' && <Templates numberId={numberId} number={number} isAdmin={isAdmin} />}
-          {page === 'broadcasts' && <Broadcasts numberId={numberId} number={number} />}
+          {page === 'broadcasts' && <Broadcasts numberId={numberId} number={number} socket={socket} />}
           {page === 'numbers' && <Numbers numbers={numbers} isAdmin={isAdmin} reload={reload} onAdded={(id) => setNumberId(id)} />}
           {page === 'settings' && <Settings me={user} isAdmin={isAdmin} onUsersChanged={loadUsers} />}
         </div>

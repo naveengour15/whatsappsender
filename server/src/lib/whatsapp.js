@@ -8,7 +8,7 @@ async function graph(token, path, { method = 'GET', body, form } = {}) {
   let payload;
   if (form) payload = form;
   else if (body) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
-  const r = await fetch(`${base()}${path}`, { method, headers, body: payload });
+  const r = await fetch(`${base()}${path}`, { method, headers, body: payload, signal: AbortSignal.timeout(15000) });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     const e = new Error(data?.error?.error_user_msg || data?.error?.message || `Meta error ${r.status}`);

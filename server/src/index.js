@@ -57,6 +57,9 @@ async function seedAdmin() {
   console.log(`Admin ban gaya: ${email}`);
 }
 
+process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err?.message || err));
+process.on('uncaughtException', (err) => console.error('Uncaught exception:', err?.message || err));
+
 const port = Number(process.env.PORT || 4000);
 (async () => {
   await seedAdmin();
