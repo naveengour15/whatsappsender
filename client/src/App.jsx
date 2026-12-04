@@ -64,6 +64,8 @@ function Shell({ user, onLogout }) {
   const [socket, setSocket] = useState(null);
   const [connected, setConnected] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [brandOpen, setBrandOpen] = useState(false);
+  const brandRef = useRef(null);
   const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
   const [notifPerm, setNotifPerm] = useState(() => getNotifPermission());
   const [toast, setToast] = useState(null);
@@ -132,6 +134,12 @@ function Shell({ user, onLogout }) {
   }, [socket, openChat]);
 
   useEffect(() => {
+    const h = (e) => { if (brandRef.current && !brandRef.current.contains(e.target)) setBrandOpen(false); };
+    document.addEventListener('mousedown', h);
+    return () => document.removeEventListener('mousedown', h);
+  }, []);
+
+  useEffect(() => {
     const t = setInterval(refreshNumbers, 30000);
     return () => clearInterval(t);
   }, [refreshNumbers]);
@@ -169,15 +177,64 @@ function Shell({ user, onLogout }) {
       {menuOpen && <div className="sidebar-backdrop" onClick={() => setMenuOpen(false)} />}
 
       <aside className={`sidebar ${menuOpen ? 'open' : ''}`} aria-label="Primary navigation">
-        <div className="sidebar-brand" onClick={() => go('dashboard')} role="button" tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && go('dashboard')}>
-          <div className="brand-orb"><span>FSR</span></div>
-          <div className="brand-meta">
-            <strong>FSR WhatsApp</strong>
-            <small>{number ? number.label : 'Cloud Inbox Studio'}</small>
-          </div>
-          <button type="button" className="sidebar-close" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); }} aria-label="Close menu">
-            <Icon name="close" size={18} />
+        <div className="sidebar-brand-wrap" ref={brandRef}>
+          <button
+            type="button"
+            className={`sidebar-brand ${brandOpen ? 'open' : ''}`}
+            onClick={() => setBrandOpen((o) => !o)}
+            aria-expanded={brandOpen}
+            title="Switch WhatsApp number"
+          >
+            <div className="brand-orb"><span>FSR</span></div>
+            <div className="brand-meta">
+              <strong>FSR WhatsApp</strong>
+              <small>{number ? number.label : 'Select Number'}</small>
+            </div>
+            <span className={`brand-chev ${brandOpen ? 'rot' : ''}`}><Icon name="down" size={16} /></span>
+            <span
+              className="sidebar-close"
+              role="button"
+              tabIndex={0}
+              onClick={(e) => { e.stopPropagation(); setMenuOpen(false); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); setMenuOpen(false); } }}
+              aria-label="Close menu"
+            >
+              <Icon name="close" size={18} />
+            </span>
           </button>
+
+          {brandOpen && (
+            <div className="brand-menu" role="listbox" aria-label="WhatsApp Numbers">
+              <div className="brand-menu-head">Switch WhatsApp Number</div>
+              {numbers.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  role="option"
+                  aria-selected={n.id === numberId}
+                  className={`brand-menu-item ${n.id === numberId ? 'on' : ''}`}
+                  onClick={() => { setNumberId(n.id); setBrandOpen(false); setMenuOpen(false); }}
+                >
+                  <span className={`pinned-dot ${n.is_active ? 'ok' : 'off'}`} />
+                  <span className="brand-menu-text">
+                    <strong>{n.label}</strong>
+                    <small>{n.display_phone || n.phone_number_id}{!n.is_active ? ' · Paused' : ''}</small>
+                  </span>
+                  {n.unread > 0
+                    ? <span className="nav-pill hot">{n.unread}</span>
+                    : n.id === numberId && <span className="brand-check"><Icon name="check" size={14} /></span>}
+                </button>
+              ))}
+              {!numbers.length && <div className="brand-menu-empty">No numbers added yet</div>}
+              <button
+                type="button"
+                className="brand-menu-manage"
+                onClick={() => { setBrandOpen(false); go('numbers'); }}
+              >
+                <Icon name="numbers" size={15} /> Manage WhatsApp Numbers
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="sidebar-scroll">

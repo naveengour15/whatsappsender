@@ -223,6 +223,8 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
   }, [numberId]);
 
   const t = tpls.find((x) => String(x.id) === String(tid));
+  const detectedVars = t ? [...String(t.body_text || '').matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])) : [];
+  const varCount = t ? Math.max(Number(t.var_count || 0), detectedVars.length ? Math.max(...detectedVars) : 0) : 0;
   const needsMedia = t && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(t.header_format);
 
   // Initialize variable mappings whenever template or source changes
@@ -231,16 +233,15 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
     setMedia('');
     if (sourceType === 'excel') {
       const cols = fileInfo?.columns || [];
-      const fallbackCol = nameCol || cols[0] || '';
-      setVars(Array.from({ length: t.var_count }, (_, idx) => (
-        fallbackCol
-          ? { type: 'column', column: cols[idx] || fallbackCol, value: '' }
+      setVars(Array.from({ length: varCount }, (_, idx) => (
+        cols.length
+          ? { type: 'column', column: cols[idx] || cols[0], value: '' }
           : { type: 'text', column: '', value: '' }
       )));
     } else {
-      setVars(Array.from({ length: t.var_count }, () => ({ type: 'field', field: 'name', value: '' })));
+      setVars(Array.from({ length: varCount }, () => ({ type: 'field', field: 'name', value: '' })));
     }
-  }, [tid, sourceType, fileInfo?.upload_id]); // eslint-disable-line
+  }, [tid, varCount, sourceType, fileInfo?.upload_id]); // eslint-disable-line
 
   // Validate Excel recipients whenever upload/columns change
   useEffect(() => {
@@ -395,13 +396,13 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
           )}
         </div>
 
-        {/* STEP 2: Upload Excel / CSV or Choose Saved Contacts */}
+        {/* STEP 2: Upload Excel / CSV & Match Template Variables */}
         <div className="panel step-card">
           <div className="step-head">
             <span className="step-num">2</span>
             <div style={{ flex: 1 }}>
-              <h3>Upload Excel / CSV Recipients</h3>
-              <small className="muted">Upload .xlsx, .xls, or .csv sheet to map columns directly to your template</small>
+              <h3>Upload Excel & Map Template Variables</h3>
+              <small className="muted">Upload .xlsx, .xls, or .csv and match each template variable with an Excel column or Custom text</small>
             </div>
             <div className="seg-toggle">
               <button type="button" className={sourceType === 'excel' ? 'on' : ''} onClick={() => setSourceType('excel')}>Excel / CSV</button>
@@ -426,21 +427,6 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
 
               {fileInfo && (
                 <>
-                  <div className="form-grid mt">
-                    <label>Phone Number Column *
-                      <select value={phoneCol} onChange={(e) => setPhoneCol(e.target.value)} required>
-                        <option value="">Select phone column…</option>
-                        {fileInfo.columns.map((c) => <option key={c} value={c}>{c}</option>)}
-                      </select>
-                    </label>
-                    <label>Contact Name Column (optional)
-                      <select value={nameCol} onChange={(e) => setNameCol(e.target.value)}>
-                        <option value="">— None —</option>
-                        {fileInfo.columns.map((c) => <option key={c} value={c}>{c}</option>)}
-                      </select>
-                    </label>
-                  </div>
-
                   {excelStats && (
                     <div className="excel-summary mt">
                       <span className="pill ok">{excelStats.valid} Valid Recipients</span>
@@ -449,6 +435,72 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
                       {excelStats.opted_out > 0 && <span className="pill bad">{excelStats.opted_out} Opted-Out Skipped</span>}
                     </div>
                   )}
+
+                  {/* Side-by-side Mapping: Template Variable == Excel Column / Custom */}
+                  <div className="map-box mt">
+                    <div className="map-head">
+                      <span>Template Variable</span>
+                      <span />
+                      <span>Excel Column / Custom Value</span>
+                    </div>
+
+                    {/* Phone Number Mapping Row */}
+                    <div className="map-row">
+                      <div className="map-left">
+                        <span className="var-tag phone">Phone *</span>
+                        <span className="map-desc">WhatsApp Number</span>
+                      </div>
+                      <span className="map-eq">=</span>
+                      <div className="map-right">
+                        <select value={phoneCol} onChange={(e) => setPhoneCol(e.target.value)} required>
+                          <option value="">Select Excel Phone Column…</option>
+                          {fileInfo.columns.map((c) => <option key={c} value={c}>{c}</option>)}
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Template Variables {{1}}, {{2}}... Mapping Rows */}
+                    {!t && (
+                      <div className="map-hint">Select a template in Step 1 above to map <code>{'{{1}}'}</code>, <code>{'{{2}}'}</code> variables here.</div>
+                    )}
+                    {t && varCount === 0 && (
+                      <div className="map-hint">This template has no variables — only the Phone column above is required.</div>
+                    )}
+                    {t && vars.map((v, i) => (
+                      <div className="map-row" key={i}>
+                        <div className="map-left">
+                          <span className="var-tag">{'{{'}{i + 1}{'}}'}</span>
+                          <span className="map-desc">Template Variable {i + 1}</span>
+                        </div>
+                        <span className="map-eq">=</span>
+                        <div className="map-right">
+                          <select
+                            value={v.type === 'text' ? '__CUSTOM__' : (v.column || '')}
+                            onChange={(e) => {
+                              if (e.target.value === '__CUSTOM__') setVar(i, { type: 'text', column: '' });
+                              else setVar(i, { type: 'column', column: e.target.value, value: '' });
+                            }}
+                            required
+                          >
+                            <option value="">Select Excel Column or Custom…</option>
+                            {fileInfo.columns.map((col) => (
+                              <option key={col} value={col}>{col}</option>
+                            ))}
+                            <option value="__CUSTOM__">Custom (Type fixed value)</option>
+                          </select>
+                          {v.type === 'text' && (
+                            <input
+                              className="map-custom-input"
+                              placeholder={`Type custom value for {{${i + 1}}} (sent to all)`}
+                              value={v.value}
+                              onChange={(e) => setVar(i, { value: e.target.value })}
+                              required
+                            />
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
 
                   {fileInfo.preview?.length > 0 && (
                     <div className="preview-table-wrap mt">
@@ -485,77 +537,56 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
                 </div>
               )}
               <p className="count-line">{contactCount === null ? 'Calculating…' : <><strong>{contactCount}</strong> eligible contacts</>}</p>
+
+              {t && varCount > 0 && (
+                <div className="map-box mt">
+                  <div className="map-head">
+                    <span>Template Variable</span>
+                    <span />
+                    <span>Contact Field / Custom Value</span>
+                  </div>
+                  {vars.map((v, i) => (
+                    <div className="map-row" key={i}>
+                      <div className="map-left">
+                        <span className="var-tag">{'{{'}{i + 1}{'}}'}</span>
+                        <span className="map-desc">Template Variable {i + 1}</span>
+                      </div>
+                      <span className="map-eq">=</span>
+                      <div className="map-right">
+                        <select
+                          value={v.type === 'text' ? '__CUSTOM__' : (v.field || 'name')}
+                          onChange={(e) => {
+                            if (e.target.value === '__CUSTOM__') setVar(i, { type: 'text' });
+                            else setVar(i, { type: 'field', field: e.target.value, value: '' });
+                          }}
+                        >
+                          <option value="name">Contact Name</option>
+                          <option value="phone">Phone Number</option>
+                          <option value="email">Email Address</option>
+                          <option value="__CUSTOM__">Custom (Type fixed value)</option>
+                        </select>
+                        {v.type === 'text' && (
+                          <input
+                            className="map-custom-input"
+                            placeholder={`Type custom value for {{${i + 1}}} (sent to all)`}
+                            value={v.value}
+                            onChange={(e) => setVar(i, { value: e.target.value })}
+                            required
+                          />
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        {/* STEP 3: Map Template Variables (Excel Column OR Custom Text below dropdown) */}
-        {t && t.var_count > 0 && (
-          <div className="panel step-card">
-            <div className="step-head">
-              <span className="step-num">3</span>
-              <div>
-                <h3>Match Template Variables</h3>
-                <small className="muted">Map each template variable to an Excel column, or choose Custom Text to send the same text to everyone</small>
-              </div>
-            </div>
-
-            <div className="var-map-list mt">
-              {vars.map((v, i) => (
-                <div className="var-map-item" key={i}>
-                  <div className="var-map-top">
-                    <span className="var-tag">{'{{'}{i + 1}{'}}'}</span>
-                    {sourceType === 'excel' ? (
-                      <select
-                        value={v.type === 'text' ? '__CUSTOM__' : (v.column || '')}
-                        onChange={(e) => {
-                          if (e.target.value === '__CUSTOM__') setVar(i, { type: 'text', column: '' });
-                          else setVar(i, { type: 'column', column: e.target.value, value: '' });
-                        }}
-                        required
-                      >
-                        <option value="">Select Excel column or Custom Text…</option>
-                        {(fileInfo?.columns || []).map((col) => (
-                          <option key={col} value={col}>Excel Column: {col}</option>
-                        ))}
-                        <option value="__CUSTOM__">Custom Text (same for everyone)</option>
-                      </select>
-                    ) : (
-                      <select
-                        value={v.type === 'text' ? '__CUSTOM__' : (v.field || 'name')}
-                        onChange={(e) => {
-                          if (e.target.value === '__CUSTOM__') setVar(i, { type: 'text' });
-                          else setVar(i, { type: 'field', field: e.target.value, value: '' });
-                        }}
-                      >
-                        <option value="name">Contact Name</option>
-                        <option value="phone">Phone Number</option>
-                        <option value="email">Email Address</option>
-                        <option value="__CUSTOM__">Custom Text (same for everyone)</option>
-                      </select>
-                    )}
-                  </div>
-
-                  {v.type === 'text' && (
-                    <div className="var-custom-box">
-                      <input
-                        placeholder={`Enter custom text for {{${i + 1}}} (sent to all recipients)`}
-                        value={v.value}
-                        onChange={(e) => setVar(i, { value: e.target.value })}
-                        required
-                      />
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* STEP 4: Batching, Delay & Launch (Anti-Overload) */}
+        {/* STEP 3: Batching, Delay & Launch (Anti-Overload) */}
         <div className="panel step-card">
           <div className="step-head">
-            <span className="step-num">{t && t.var_count > 0 ? '4' : '3'}</span>
+            <span className="step-num">3</span>
             <div>
               <h3>Batching, Delay & Schedule (Server-Safe Mode)</h3>
               <small className="muted">Control how many users receive messages per batch and the cooldown pause between batches so your server never overloads</small>
