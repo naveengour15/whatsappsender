@@ -115,10 +115,15 @@ async function runOneBatch(io, b) {
       try {
         const { conversationId } = await ensureConversation(b.number_id, { wa_id: r.phone, name: r.name || null });
         const body = renderTemplate(b.body_text, params);
+        const isMetaMedia = fmt && String(b.header_media_url || '').startsWith('media:');
+        const mediaParts = isMetaMedia ? String(b.header_media_url).slice(6).split('|') : [];
+        const msgType = isMetaMedia ? fmt.toLowerCase() : 'text';
+        const msgMediaId = isMetaMedia ? mediaParts[0] || null : null;
+        const msgFilename = isMetaMedia ? mediaParts[1] || null : null;
         await pool.query(
-          `INSERT IGNORE INTO messages (conversation_id, number_id, wamid, direction, type, body, status, sent_by, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?)`,
-          [conversationId, b.number_id, wamid, 'out', 'text', body, 'sent', b.created_by, now]
+          `INSERT IGNORE INTO messages (conversation_id, number_id, wamid, direction, type, body, media_id, filename, status, sent_by, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+          [conversationId, b.number_id, wamid, 'out', msgType, body, msgMediaId, msgFilename, 'sent', b.created_by, now]
         );
         await pool.query(
           'UPDATE conversations SET last_message_text=?, last_message_at=? WHERE id=?',

@@ -122,10 +122,15 @@ router.post('/:id/template', async (req, res) => {
     return res.status(400).json({ error: `Is template me ${t.var_count} variable bharne hain` });
   }
   const fmt = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(t.header_format) ? t.header_format : null;
-  if (fmt && !header_media_url) return res.status(400).json({ error: `Is template ke header ke liye ${fmt.toLowerCase()} ka public URL chahiye` });
+  if (fmt && !header_media_url) return res.status(400).json({ error: `Header requires a ${fmt.toLowerCase()} upload or public URL.` });
   const shown = renderTemplate(t.body_text, list);
+  const isMetaMedia = fmt && String(header_media_url).startsWith('media:');
+  const mediaParts = isMetaMedia ? String(header_media_url).slice(6).split('|') : [];
   return deliver(req, res, conv, {
-    type: 'text', body: shown,
+    type: isMetaMedia ? fmt.toLowerCase() : 'text',
+    body: shown,
+    filename: isMetaMedia ? mediaParts[1] || null : null,
+    uploadFirst: isMetaMedia ? async () => mediaParts[0] : null,
     send: (n) => wa.sendTemplate(n, conv.wa_id, t.name, t.language, list.slice(0, t.var_count), fmt ? header_media_url : null, fmt),
   });
 });

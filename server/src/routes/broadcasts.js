@@ -9,11 +9,12 @@ const pool = require('../db');
 const { requireAuth } = require('../lib/auth');
 const { normalizePhone, renderTemplate } = require('../lib/conversations');
 const { emitProgress } = require('../lib/broadcastRunner');
+const wa = require('../lib/whatsapp');
 
 const router = express.Router();
 router.use(requireAuth);
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024 } });
 const TMP_DIR = path.join(os.tmpdir(), 'fsr-wa-uploads');
 if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 
@@ -112,6 +113,76 @@ async function prepareExcelRecipients(numberId, uploadData, phoneCol, nameCol) {
   return { valid, invalid, duplicates, optedOutCount };
 }
 
+async function prepareCampaignRecipients(numberId, sourceCampaignId, filter = 'all') {
+  const [[src]] = await pool.query('SELECT id, name FROM broadcasts WHERE id=? AND number_id=?', [sourceCampaignId, numberId]);
+  if (!src) throw new Error('Selected previous campaign was not found.');
+
+  const statusCond = {
+    all: '',
+    sent: `AND r.status IN ('sent','delivered','read')`,
+    delivered: `AND r.status IN ('delivered','read')`,
+    read: `AND r.status='read'`,
+    unread_delivered: `AND r.status='delivered'`,
+    failed: `AND r.status='failed'`,
+    pending: `AND r.status='pending'`,
+  }[filter] ?? '';
+
+  const [rows] = await pool.query(
+    `SELECT r.phone, MAX(r.name) AS name, MAX(c.email) AS email, MAX(c.id) AS contact_id
+     FROM broadcast_recipients r
+     LEFT JOIN contacts c ON c.number_id=? AND c.wa_id=r.phone
+     WHERE r.broadcast_id=? ${statusCond}
+     GROUP BY r.phone
+     ORDER BY MIN(r.id) ASC`,
+    [numberId, src.id]
+  );
+
+  const [optRows] = await pool.query('SELECT wa_id FROM contacts WHERE number_id=? AND opted_out=1 AND wa_id IS NOT NULL', [numberId]);
+  const optedOut = new Set(optRows.map((x) => x.wa_id));
+
+  const valid = [];
+  let optedOutCount = 0;
+  for (const r of rows) {
+    if (optedOut.has(r.phone)) { optedOutCount++; continue; }
+    valid.push({ contactId: r.contact_id || null, phone: r.phone, name: r.name || null, email: r.email || '' });
+  }
+  return { sourceName: src.name, valid, optedOutCount };
+}
+
+// Upload local Image / Video / Document directly to Meta Media API for template headers
+router.post('/upload-header-media', upload.single('file'), async (req, res, next) => {
+  try {
+    const numberId = req.body?.number_id;
+    const expectedFmt = String(req.body?.header_format || '').toUpperCase();
+    if (!numberId) return res.status(400).json({ error: 'number_id is required.' });
+    if (!req.file) return res.status(400).json({ error: 'Please choose a file to upload.' });
+
+    const mime = req.file.mimetype || 'application/octet-stream';
+    if (expectedFmt === 'IMAGE') {
+      if (!/^image\/(jpeg|png|webp)$/i.test(mime)) return res.status(400).json({ error: 'Please upload a JPG or PNG image.' });
+      if (req.file.size > 5 * 1024 * 1024) return res.status(400).json({ error: 'Image must be smaller than 5 MB (Meta WhatsApp limit).' });
+    } else if (expectedFmt === 'VIDEO') {
+      if (!/^video\/(mp4|3gpp)$/i.test(mime)) return res.status(400).json({ error: 'Please upload an MP4 video.' });
+    }
+
+    const num = await wa.getNumber(numberId);
+    if (!num) return res.status(404).json({ error: 'WhatsApp number not found.' });
+
+    const filename = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+    const mediaId = await wa.uploadMedia(num, req.file.buffer, mime, filename);
+    const safeName = filename.replace(/\|/g, '_').slice(0, 140);
+    res.json({
+      media_id: mediaId,
+      media_ref: `media:${mediaId}|${safeName}`,
+      filename,
+      mime,
+      size: req.file.size,
+    });
+  } catch (e) {
+    res.status(400).json({ error: e.message || 'Media upload to Meta failed.' });
+  }
+});
+
 // Parse uploaded Excel (.xlsx, .xls) or CSV file
 router.post('/parse-file', upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Please upload an Excel (.xlsx/.xls) or CSV file.' });
@@ -180,6 +251,21 @@ router.post('/audience-count', async (req, res, next) => {
     const rows = await contactsAudience(req.body?.number_id, req.body?.audience);
     res.json({ count: rows.length });
   } catch (e) { next(e); }
+});
+
+// Preview eligible recipients from a previous campaign
+router.post('/preview-campaign', async (req, res, next) => {
+  try {
+    const { number_id, source_campaign_id, filter = 'all' } = req.body || {};
+    if (!number_id || !source_campaign_id) return res.status(400).json({ error: 'Select a previous campaign.' });
+    const stats = await prepareCampaignRecipients(number_id, source_campaign_id, filter);
+    res.json({
+      source_name: stats.sourceName,
+      valid: stats.valid.length,
+      opted_out: stats.optedOutCount,
+      sample: stats.valid[0] || null,
+    });
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
 // List broadcast campaign history (single optimized aggregate query)
@@ -266,10 +352,12 @@ router.post('/', async (req, res, next) => {
       number_id,
       name,
       template_id,
-      source_type = 'contacts', // 'excel' | 'contacts'
+      source_type = 'contacts', // 'excel' | 'contacts' | 'campaign'
       upload_id,
       phone_col,
       name_col,
+      source_campaign_id,
+      campaign_filter = 'all',
       audience: aud,
       vars,
       header_media_url,
@@ -329,6 +417,22 @@ router.post('/', async (req, res, next) => {
         });
         return { contactId: null, phone: item.phone, name: item.name, params, batchNo: Math.floor(idx / batchSize) + 1 };
       });
+    } else if (source_type === 'campaign') {
+      if (!source_campaign_id) return res.status(400).json({ error: 'Please select a previous campaign.' });
+      const { sourceName, valid } = await prepareCampaignRecipients(number_id, source_campaign_id, campaign_filter);
+      if (!valid.length) {
+        return res.status(400).json({ error: 'No eligible recipients found in the selected campaign filter (opted-out users are excluded).' });
+      }
+      sourceFilename = `From: ${sourceName}`.slice(0, 250);
+      preparedRows = valid.map((c, idx) => {
+        const params = mapping.slice(0, t.var_count).map((v) => {
+          if (v.type === 'text') return String(v.value).trim();
+          if (v.field === 'phone') return c.phone;
+          if (v.field === 'email') return c.email || '';
+          return c.name || c.phone;
+        });
+        return { contactId: c.contactId, phone: c.phone, name: c.name, params, batchNo: Math.floor(idx / batchSize) + 1 };
+      });
     } else {
       const contacts = await contactsAudience(number_id, aud);
       if (!contacts.length) {
@@ -359,7 +463,7 @@ router.post('/', async (req, res, next) => {
         number_id, String(name).trim(), t.name, t.language, t.body_text, fmt ? header_media_url : null,
         future ? 'scheduled' : 'running',
         batchSize, batchDelaySec, msgDelayMs, totalBatches, 0,
-        source_type === 'excel' ? 'excel' : 'contacts', sourceFilename,
+        source_type === 'excel' ? 'excel' : source_type === 'campaign' ? 'campaign' : 'contacts', sourceFilename,
         future ? when : null, req.user.id,
       ]
     );

@@ -70,7 +70,17 @@ function sendTemplate(n, to, name, language, params = [], headerMediaUrl = null,
   const components = [];
   if (headerMediaUrl && headerFormat) {
     const k = headerFormat.toLowerCase(); // image | video | document
-    components.push({ type: 'header', parameters: [{ type: k, [k]: { link: headerMediaUrl } }] });
+    if (String(headerMediaUrl).startsWith('media:')) {
+      const rest = String(headerMediaUrl).slice(6);
+      const sep = rest.indexOf('|');
+      const id = sep >= 0 ? rest.slice(0, sep) : rest;
+      const filename = sep >= 0 ? rest.slice(sep + 1) : '';
+      const obj = { id };
+      if (k === 'document' && filename) obj.filename = filename;
+      components.push({ type: 'header', parameters: [{ type: k, [k]: obj }] });
+    } else {
+      components.push({ type: 'header', parameters: [{ type: k, [k]: { link: headerMediaUrl } }] });
+    }
   }
   if (params.length) components.push({ type: 'body', parameters: params.map((text) => ({ type: 'text', text: String(text) })) });
   if (components.length) template.components = components;

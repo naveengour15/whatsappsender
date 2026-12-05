@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, getToken } from './api.js';
 import { Icon, RingGauge } from './ui.jsx';
+import HeaderMediaInput from './HeaderMediaInput.jsx';
+import TemplateSelect from './TemplateSelect.jsx';
 
 const ST = {
   running: ['ok', 'Running'],
@@ -21,13 +23,14 @@ function cooldownLeft(nextAt) {
 export default function Broadcasts({ numberId, number, socket }) {
   const [list, setList] = useState([]);
   const [view, setView] = useState(null); // null | 'new' | id
+  const [copyFrom, setCopyFrom] = useState(null);
 
   const load = useCallback(async () => {
     if (!numberId) { setList([]); return; }
     try { setList(await api(`/broadcasts?number_id=${numberId}`)); } catch { /* ignore */ }
   }, [numberId]);
 
-  useEffect(() => { setView(null); }, [numberId]);
+  useEffect(() => { setView(null); setCopyFrom(null); }, [numberId]);
   useEffect(() => {
     load();
     const t = setInterval(load, 15000); // Light fallback; live updates arrive via Socket.io
@@ -49,18 +52,25 @@ export default function Broadcasts({ numberId, number, socket }) {
     return () => socket.off('broadcast:progress', onProg);
   }, [socket, numberId, load]);
 
+  function startCopy(campaign) {
+    setCopyFrom(campaign);
+    setView('new');
+  }
+
   if (view === 'new') {
     return (
       <NewBroadcast
         numberId={numberId}
         number={number}
-        onBack={() => setView(null)}
-        onCreated={(id) => { load(); setView(id); }}
+        campaigns={list}
+        copyFrom={copyFrom}
+        onBack={() => { setView(null); setCopyFrom(null); }}
+        onCreated={(id) => { setCopyFrom(null); load(); setView(id); }}
       />
     );
   }
   if (view) {
-    return <Detail id={view} socket={socket} onBack={() => { setView(null); load(); }} />;
+    return <Detail id={view} socket={socket} onBack={() => { setView(null); load(); }} onCopy={startCopy} />;
   }
 
   const totalSent = list.reduce((a, b) => a + Number(b.sent || 0), 0);
@@ -81,7 +91,7 @@ export default function Broadcasts({ numberId, number, socket }) {
               : 'Select a WhatsApp number first.'}
           </p>
         </div>
-        <button className="btn primary" onClick={() => setView('new')} disabled={!numberId}>
+        <button className="btn primary" onClick={() => { setCopyFrom(null); setView('new'); }} disabled={!numberId}>
           <Icon name="plus" size={15} /> New Broadcast
         </button>
       </div>
@@ -141,6 +151,7 @@ export default function Broadcasts({ numberId, number, socket }) {
               <th>Delivered</th>
               <th>Pending</th>
               <th>Failed</th>
+              <th className="acts">Action</th>
             </tr>
           </thead>
           <tbody>
@@ -171,11 +182,16 @@ export default function Broadcasts({ numberId, number, socket }) {
                   <td><strong>{b.delivered}</strong><small>{b.read_count} read</small></td>
                   <td><strong>{b.pending}</strong></td>
                   <td>{b.failed ? <span className="bad-text">{b.failed}</span> : 0}</td>
+                  <td className="acts" onClick={(e) => e.stopPropagation()}>
+                    <button className="act-msg" onClick={() => startCopy(b)} title="Reuse these recipients in a new campaign">
+                      <Icon name="copy" size={13} /> Copy as New
+                    </button>
+                  </td>
                 </tr>
               );
             })}
             {!list.length && (
-              <tr><td colSpan="8" className="empty">No broadcast campaigns yet. Click "New Broadcast" to launch your first campaign.</td></tr>
+              <tr><td colSpan="9" className="empty">No broadcast campaigns yet. Click "New Broadcast" to launch your first campaign.</td></tr>
             )}
           </tbody>
         </table>
@@ -184,15 +200,16 @@ export default function Broadcasts({ numberId, number, socket }) {
   );
 }
 
-function NewBroadcast({ numberId, number, onBack, onCreated }) {
+function NewBroadcast({ numberId, number, campaigns = [], copyFrom = null, onBack, onCreated }) {
   const [tpls, setTpls] = useState([]);
   const [tags, setTags] = useState([]);
-  const [name, setName] = useState('');
+  const [name, setName] = useState(() => (copyFrom ? `${copyFrom.name} (Copy)` : ''));
   const [tid, setTid] = useState('');
   const [media, setMedia] = useState('');
+  const [mediaPreview, setMediaPreview] = useState(null);
 
-  // Audience source: 'excel' (default) | 'contacts'
-  const [sourceType, setSourceType] = useState('excel');
+  // Audience source: 'excel' | 'contacts' | 'campaign'
+  const [sourceType, setSourceType] = useState(() => (copyFrom ? 'campaign' : 'excel'));
   const [fileInfo, setFileInfo] = useState(null); // { upload_id, filename, columns, total_rows, preview }
   const [uploading, setUploading] = useState(false);
   const [phoneCol, setPhoneCol] = useState('');
@@ -200,27 +217,40 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
   const [excelStats, setExcelStats] = useState(null); // { valid, invalid, duplicates, opted_out, sample_row }
   const fileRef = useRef(null);
 
-  // Saved contacts fallback mode
+  // Saved contacts mode
   const [contactMode, setContactMode] = useState('all');
   const [pickTags, setPickTags] = useState([]);
   const [contactCount, setContactCount] = useState(null);
+
+  // Old Campaign reuse mode
+  const [sourceCampaignId, setSourceCampaignId] = useState(() => (copyFrom ? String(copyFrom.id) : ''));
+  const [campaignFilter, setCampaignFilter] = useState('all');
+  const [campaignStats, setCampaignStats] = useState(null); // { source_name, valid, opted_out, sample }
 
   // Template variable mapping
   const [vars, setVars] = useState([]);
 
   // Batch & Delay settings (server-safe defaults)
-  const [batchSize, setBatchSize] = useState(50);
-  const [batchDelaySec, setBatchDelaySec] = useState(15);
-  const [msgDelayMs, setMsgDelayMs] = useState(300);
+  const [batchSize, setBatchSize] = useState(() => copyFrom?.batch_size || 50);
+  const [batchDelaySec, setBatchDelaySec] = useState(() => copyFrom?.batch_delay_sec ?? 15);
+  const [msgDelayMs, setMsgDelayMs] = useState(() => copyFrom?.msg_delay_ms || 300);
   const [when, setWhen] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
   useEffect(() => {
-    api(`/templates?number_id=${numberId}`).then((r) => setTpls(r.filter((t) => t.status === 'APPROVED'))).catch(() => {});
+    api(`/templates?number_id=${numberId}`).then((r) => {
+      const approved = r.filter((t) => t.status === 'APPROVED');
+      setTpls(approved);
+      if (copyFrom) {
+        const match = approved.find((x) => x.name === copyFrom.template_name && x.language === copyFrom.language)
+          || approved.find((x) => x.name === copyFrom.template_name);
+        if (match) setTid(String(match.id));
+      }
+    }).catch(() => {});
     api('/contacts/tags').then(setTags).catch(() => {});
-  }, [numberId]);
+  }, [numberId]); // eslint-disable-line
 
   const t = tpls.find((x) => String(x.id) === String(tid));
   const detectedVars = t ? [...String(t.body_text || '').matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])) : [];
@@ -266,6 +296,17 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
     return () => clearTimeout(h);
   }, [sourceType, numberId, contactMode, pickTags.join('|')]); // eslint-disable-line
 
+  // Old campaign audience preview
+  useEffect(() => {
+    if (sourceType !== 'campaign' || !sourceCampaignId) { setCampaignStats(null); return; }
+    let on = true;
+    api('/broadcasts/preview-campaign', {
+      method: 'POST',
+      body: { number_id: numberId, source_campaign_id: sourceCampaignId, filter: campaignFilter },
+    }).then((r) => { if (on) setCampaignStats(r); }).catch((e) => { if (on) setErr(e.message); });
+    return () => { on = false; };
+  }, [sourceType, numberId, sourceCampaignId, campaignFilter]);
+
   async function handleFileUpload(e) {
     const f = e.target.files?.[0];
     e.target.value = '';
@@ -287,16 +328,26 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
   const setVar = (i, patch) => setVars(vars.map((v, j) => (j === i ? { ...v, ...patch } : v)));
 
   const sampleRow = excelStats?.sample_row || fileInfo?.preview?.[0] || null;
+  const sampleCampaign = campaignStats?.sample || null;
   const previewLabels = vars.map((v, i) => {
     if (v.type === 'text') return v.value || `[Custom {{${i + 1}}}]`;
     if (sourceType === 'excel') {
       if (v.column && sampleRow && sampleRow[v.column]) return sampleRow[v.column];
       return v.column ? `[${v.column}]` : `{{${i + 1}}}`;
     }
+    if (sourceType === 'campaign' && sampleCampaign) {
+      if (v.field === 'phone') return sampleCampaign.phone || '[Phone]';
+      if (v.field === 'email') return sampleCampaign.email || '[Email]';
+      return sampleCampaign.name || sampleCampaign.phone || '[Name]';
+    }
     return { name: '[Contact Name]', phone: '[Phone]', email: '[Email]' }[v.field] || `{{${i + 1}}}`;
   });
 
-  const recipientCount = sourceType === 'excel' ? (excelStats?.valid ?? 0) : (contactCount ?? 0);
+  const recipientCount = sourceType === 'excel'
+    ? (excelStats?.valid ?? 0)
+    : sourceType === 'campaign'
+      ? (campaignStats?.valid ?? 0)
+      : (contactCount ?? 0);
   const safeBatchSize = Math.max(1, Math.min(500, Number(batchSize) || 50));
   const safeDelaySec = Math.max(0, Math.min(3600, Number(batchDelaySec) || 0));
   const safeMsgMs = Math.max(150, Math.min(5000, Number(msgDelayMs) || 300));
@@ -322,6 +373,8 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
           upload_id: sourceType === 'excel' ? fileInfo?.upload_id : null,
           phone_col: sourceType === 'excel' ? phoneCol : null,
           name_col: sourceType === 'excel' ? nameCol : null,
+          source_campaign_id: sourceType === 'campaign' ? Number(sourceCampaignId) : null,
+          campaign_filter: sourceType === 'campaign' ? campaignFilter : null,
           audience: sourceType === 'contacts' ? { mode: contactMode, tags: pickTags } : null,
           vars,
           header_media_url: media,
@@ -363,16 +416,10 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
             <label>Campaign Name
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. December Offer Campaign" required />
             </label>
-            <label>Approved Template
-              <select value={tid} onChange={(e) => setTid(e.target.value)} required>
-                <option value="">Select a template…</option>
-                {tpls.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    {x.name} ({x.language}){x.var_count ? ` · ${x.var_count} var` : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="field-block">
+              <span className="field-label">Approved Template</span>
+              <TemplateSelect templates={tpls} value={tid} onChange={setTid} placeholder="Search & select a template…" />
+            </div>
           </div>
 
           {!tpls.length && <div className="notice bad mt">No approved templates found. Go to the Templates page and click "Sync from Meta".</div>}
@@ -384,13 +431,21 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
                 <span className="pill ok">{t.var_count} {t.var_count === 1 ? 'Variable' : 'Variables'}</span>
               </div>
               {t.header_text && <div className="tpl-prev head mt">{t.header_text}</div>}
-              <div className="tpl-prev mt">{fill(t.body_text, previewLabels)}</div>
+              <div className="tpl-prev mt">
+                {needsMedia && t.header_format === 'IMAGE' && mediaPreview && (
+                  <img className="tpl-prev-img" src={mediaPreview} alt="Header preview" />
+                )}
+                {fill(t.body_text, previewLabels)}
+              </div>
               {t.footer_text && <div className="tpl-foot mt">{t.footer_text}</div>}
               {needsMedia && (
-                <label className="mt">
-                  Header {t.header_format} Public URL
-                  <input value={media} onChange={(e) => setMedia(e.target.value)} placeholder="https://example.com/banner.jpg" required />
-                </label>
+                <HeaderMediaInput
+                  numberId={numberId}
+                  format={t.header_format}
+                  value={media}
+                  onChange={setMedia}
+                  onPreview={setMediaPreview}
+                />
               )}
             </div>
           )}
@@ -401,12 +456,13 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
           <div className="step-head">
             <span className="step-num">2</span>
             <div style={{ flex: 1 }}>
-              <h3>Upload Excel & Map Template Variables</h3>
-              <small className="muted">Upload .xlsx, .xls, or .csv and match each template variable with an Excel column or Custom text</small>
+              <h3>Select Audience & Map Template Variables</h3>
+              <small className="muted">Upload Excel/CSV, pick Saved Contacts, or reuse recipients from an Old Campaign</small>
             </div>
             <div className="seg-toggle">
               <button type="button" className={sourceType === 'excel' ? 'on' : ''} onClick={() => setSourceType('excel')}>Excel / CSV</button>
               <button type="button" className={sourceType === 'contacts' ? 'on' : ''} onClick={() => setSourceType('contacts')}>Saved Contacts</button>
+              <button type="button" className={sourceType === 'campaign' ? 'on' : ''} onClick={() => setSourceType('campaign')}>Old Campaign</button>
             </div>
           </div>
 
@@ -519,6 +575,85 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
                 </>
               )}
             </div>
+          ) : sourceType === 'campaign' ? (
+            <div className="mt">
+              <div className="form-grid">
+                <label>Previous Campaign *
+                  <select value={sourceCampaignId} onChange={(e) => setSourceCampaignId(e.target.value)} required>
+                    <option value="">Select an old campaign…</option>
+                    {campaigns.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.total} users · {new Date(c.created_at).toLocaleDateString('en-IN')})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>Which Recipients to Include
+                  <select value={campaignFilter} onChange={(e) => setCampaignFilter(e.target.value)}>
+                    <option value="all">All Recipients</option>
+                    <option value="sent">Sent / Delivered</option>
+                    <option value="delivered">Delivered Only</option>
+                    <option value="read">Read Only</option>
+                    <option value="unread_delivered">Delivered (Not Read)</option>
+                    <option value="failed">Failed Only</option>
+                    <option value="pending">Pending Only</option>
+                  </select>
+                </label>
+              </div>
+
+              {!campaigns.length && (
+                <div className="notice bad mt">No previous campaigns found for this number yet.</div>
+              )}
+
+              {campaignStats && (
+                <div className="excel-summary mt">
+                  <span className="pill ok">{campaignStats.valid} Eligible Recipients</span>
+                  {campaignStats.opted_out > 0 && <span className="pill bad">{campaignStats.opted_out} Opted-Out Skipped</span>}
+                </div>
+              )}
+
+              {t && varCount > 0 && (
+                <div className="map-box mt">
+                  <div className="map-head">
+                    <span>Template Variable</span>
+                    <span />
+                    <span>Recipient Field / Custom Value</span>
+                  </div>
+                  {vars.map((v, i) => (
+                    <div className="map-row" key={i}>
+                      <div className="map-left">
+                        <span className="var-tag">{'{{'}{i + 1}{'}}'}</span>
+                        <span className="map-desc">Template Variable {i + 1}</span>
+                      </div>
+                      <span className="map-eq">=</span>
+                      <div className="map-right">
+                        <select
+                          value={v.type === 'text' ? '__CUSTOM__' : (v.field || 'name')}
+                          onChange={(e) => {
+                            if (e.target.value === '__CUSTOM__') setVar(i, { type: 'text' });
+                            else setVar(i, { type: 'field', field: e.target.value, value: '' });
+                          }}
+                        >
+                          <option value="name">Recipient Name</option>
+                          <option value="phone">Phone Number</option>
+                          <option value="email">Email Address</option>
+                          <option value="__CUSTOM__">Custom (Type fixed value)</option>
+                        </select>
+                        {v.type === 'text' && (
+                          <input
+                            className="map-custom-input"
+                            placeholder={`Type custom value for {{${i + 1}}} (sent to all)`}
+                            value={v.value}
+                            onChange={(e) => setVar(i, { value: e.target.value })}
+                            required
+                          />
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           ) : (
             <div className="mt">
               <div className="radio-row">
@@ -629,7 +764,7 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
           {err && <div className="error mt">{err}</div>}
           <div className="row-end">
             <button type="button" className="btn" onClick={onBack}>Cancel</button>
-            <button className="btn primary" disabled={busy || !t || !recipientCount}>
+            <button className="btn primary" disabled={busy || !t || !recipientCount || (needsMedia && !media)}>
               {busy ? 'Creating Campaign…' : when ? 'Schedule Campaign' : 'Launch Broadcast'}
             </button>
           </div>
@@ -639,7 +774,7 @@ function NewBroadcast({ numberId, number, onBack, onCreated }) {
   );
 }
 
-function Detail({ id, socket, onBack }) {
+function Detail({ id, socket, onBack, onCopy }) {
   const [d, setD] = useState(null);
   const [st, setSt] = useState('');
   const [batchFilter, setBatchFilter] = useState('');
@@ -728,6 +863,7 @@ function Detail({ id, socket, onBack }) {
           </p>
         </div>
         <div className="row-gap">
+          <button className="btn small primary" onClick={() => onCopy && onCopy(b)}><Icon name="copy" size={14} /> Copy as New Campaign</button>
           <button className="btn small" onClick={downloadCsv}><Icon name="file" size={14} /> Export CSV Report</button>
           {b.status === 'running' && <button className="btn small" onClick={() => act('/pause')}>Pause</button>}
           {b.status === 'paused' && <button className="btn small primary" onClick={() => act('/resume')}>Resume</button>}
