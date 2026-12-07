@@ -6,13 +6,15 @@ const os = require('os');
 const path = require('path');
 const XLSX = require('xlsx');
 const pool = require('../db');
-const { requireAuth } = require('../lib/auth');
+const { requireAuth, requireTenant } = require('../lib/auth');
+const { assertNumberOwned } = require('../lib/tenant');
+const { getRateForCategory, getWalletBalance } = require('../lib/wallet');
 const { normalizePhone, renderTemplate } = require('../lib/conversations');
 const { emitProgress } = require('../lib/broadcastRunner');
 const wa = require('../lib/whatsapp');
 
 const router = express.Router();
-router.use(requireAuth);
+router.use(requireAuth, requireTenant);
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 16 * 1024 * 1024 } });
 const TMP_DIR = path.join(os.tmpdir(), 'fsr-wa-uploads');
@@ -75,12 +77,12 @@ const AGG_SQL = `SELECT b.*,
   FROM broadcasts b
   LEFT JOIN broadcast_recipients r ON r.broadcast_id = b.id`;
 
-async function contactsAudience(numberId, a = {}) {
-  const where = ['c.number_id=?', 'c.opted_out=0', 'c.wa_id IS NOT NULL'];
-  const vals = [numberId];
+async function contactsAudience(tenantId, numberId, a = {}) {
+  const where = ['c.tenant_id=?', 'c.number_id=?', 'c.opted_out=0', 'c.wa_id IS NOT NULL'];
+  const vals = [tenantId, numberId];
   if (a.mode === 'tags' && a.tags?.length) {
-    where.push(`EXISTS (SELECT 1 FROM contact_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id=c.id AND t.name IN (${a.tags.map(() => '?').join(',')}))`);
-    vals.push(...a.tags);
+    where.push(`EXISTS (SELECT 1 FROM contact_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.contact_id=c.id AND t.tenant_id=? AND t.name IN (${a.tags.map(() => '?').join(',')}))`);
+    vals.push(tenantId, ...a.tags);
   } else if (a.mode === 'ids') {
     if (!a.ids?.length) return [];
     where.push(`c.id IN (${a.ids.map(() => '?').join(',')})`);
@@ -90,8 +92,8 @@ async function contactsAudience(numberId, a = {}) {
   return rows;
 }
 
-async function prepareExcelRecipients(numberId, uploadData, phoneCol, nameCol) {
-  const [optRows] = await pool.query('SELECT wa_id FROM contacts WHERE number_id=? AND opted_out=1 AND wa_id IS NOT NULL', [numberId]);
+async function prepareExcelRecipients(tenantId, numberId, uploadData, phoneCol, nameCol) {
+  const [optRows] = await pool.query('SELECT wa_id FROM contacts WHERE tenant_id=? AND number_id=? AND opted_out=1 AND wa_id IS NOT NULL', [tenantId, numberId]);
   const optedOut = new Set(optRows.map((x) => x.wa_id));
   const seen = new Set();
 
@@ -113,8 +115,8 @@ async function prepareExcelRecipients(numberId, uploadData, phoneCol, nameCol) {
   return { valid, invalid, duplicates, optedOutCount };
 }
 
-async function prepareCampaignRecipients(numberId, sourceCampaignId, filter = 'all') {
-  const [[src]] = await pool.query('SELECT id, name FROM broadcasts WHERE id=? AND number_id=?', [sourceCampaignId, numberId]);
+async function prepareCampaignRecipients(tenantId, numberId, sourceCampaignId, filter = 'all') {
+  const [[src]] = await pool.query('SELECT id, name FROM broadcasts WHERE id=? AND number_id=? AND tenant_id=?', [sourceCampaignId, numberId, tenantId]);
   if (!src) throw new Error('Selected previous campaign was not found.');
 
   const statusCond = {
@@ -130,14 +132,14 @@ async function prepareCampaignRecipients(numberId, sourceCampaignId, filter = 'a
   const [rows] = await pool.query(
     `SELECT r.phone, MAX(r.name) AS name, MAX(c.email) AS email, MAX(c.id) AS contact_id
      FROM broadcast_recipients r
-     LEFT JOIN contacts c ON c.number_id=? AND c.wa_id=r.phone
+     LEFT JOIN contacts c ON c.tenant_id=? AND c.number_id=? AND c.wa_id=r.phone
      WHERE r.broadcast_id=? ${statusCond}
      GROUP BY r.phone
      ORDER BY MIN(r.id) ASC`,
-    [numberId, src.id]
+    [tenantId, numberId, src.id]
   );
 
-  const [optRows] = await pool.query('SELECT wa_id FROM contacts WHERE number_id=? AND opted_out=1 AND wa_id IS NOT NULL', [numberId]);
+  const [optRows] = await pool.query('SELECT wa_id FROM contacts WHERE tenant_id=? AND number_id=? AND opted_out=1 AND wa_id IS NOT NULL', [tenantId, numberId]);
   const optedOut = new Set(optRows.map((x) => x.wa_id));
 
   const valid = [];
@@ -165,6 +167,7 @@ router.post('/upload-header-media', upload.single('file'), async (req, res, next
       if (!/^video\/(mp4|3gpp)$/i.test(mime)) return res.status(400).json({ error: 'Please upload an MP4 video.' });
     }
 
+    if (!(await assertNumberOwned(req.tenantId, numberId))) return res.status(404).json({ error: 'WhatsApp number not found.' });
     const num = await wa.getNumber(numberId);
     if (!num) return res.status(404).json({ error: 'WhatsApp number not found.' });
 
@@ -232,10 +235,11 @@ router.post('/parse-file', upload.single('file'), (req, res) => {
 router.post('/preview-excel', async (req, res, next) => {
   try {
     const { number_id, upload_id, phone_col, name_col } = req.body || {};
+    if (!(await assertNumberOwned(req.tenantId, number_id))) return res.status(404).json({ error: 'Number not found.' });
     const uploadData = readTempUpload(upload_id);
     if (!uploadData) return res.status(400).json({ error: 'Uploaded file expired. Please upload again.' });
     if (!phone_col) return res.status(400).json({ error: 'Select the phone number column.' });
-    const stats = await prepareExcelRecipients(number_id, uploadData, phone_col, name_col);
+    const stats = await prepareExcelRecipients(req.tenantId, number_id, uploadData, phone_col, name_col);
     res.json({
       valid: stats.valid.length,
       invalid: stats.invalid,
@@ -248,17 +252,18 @@ router.post('/preview-excel', async (req, res, next) => {
 
 router.post('/audience-count', async (req, res, next) => {
   try {
-    const rows = await contactsAudience(req.body?.number_id, req.body?.audience);
+    if (!(await assertNumberOwned(req.tenantId, req.body?.number_id))) return res.status(404).json({ error: 'Number not found.' });
+    const rows = await contactsAudience(req.tenantId, req.body?.number_id, req.body?.audience);
     res.json({ count: rows.length });
   } catch (e) { next(e); }
 });
 
-// Preview eligible recipients from a previous campaign
 router.post('/preview-campaign', async (req, res, next) => {
   try {
     const { number_id, source_campaign_id, filter = 'all' } = req.body || {};
     if (!number_id || !source_campaign_id) return res.status(400).json({ error: 'Select a previous campaign.' });
-    const stats = await prepareCampaignRecipients(number_id, source_campaign_id, filter);
+    if (!(await assertNumberOwned(req.tenantId, number_id))) return res.status(404).json({ error: 'Number not found.' });
+    const stats = await prepareCampaignRecipients(req.tenantId, number_id, source_campaign_id, filter);
     res.json({
       source_name: stats.sourceName,
       valid: stats.valid.length,
@@ -273,9 +278,10 @@ router.get('/', async (req, res, next) => {
   try {
     const { number_id } = req.query;
     if (!number_id) return res.status(400).json({ error: 'number_id is required' });
+    if (!(await assertNumberOwned(req.tenantId, number_id))) return res.status(404).json({ error: 'Number not found.' });
     const [rows] = await pool.query(
-      `${AGG_SQL} WHERE b.number_id=? GROUP BY b.id ORDER BY b.id DESC LIMIT 100`,
-      [number_id]
+      `${AGG_SQL} WHERE b.tenant_id=? AND b.number_id=? GROUP BY b.id ORDER BY b.id DESC LIMIT 100`,
+      [req.tenantId, number_id]
     );
     res.json(rows.map(toNumbers));
   } catch (e) { next(e); }
@@ -284,7 +290,7 @@ router.get('/', async (req, res, next) => {
 // Campaign detail + paginated/filtered recipient history
 router.get('/:id', async (req, res, next) => {
   try {
-    const [[b]] = await pool.query(`${AGG_SQL} WHERE b.id=? GROUP BY b.id`, [req.params.id]);
+    const [[b]] = await pool.query(`${AGG_SQL} WHERE b.id=? AND b.tenant_id=? GROUP BY b.id`, [req.params.id, req.tenantId]);
     if (!b) return res.status(404).json({ error: 'Broadcast not found' });
 
     const where = ['broadcast_id=?'];
@@ -327,7 +333,7 @@ router.get('/:id', async (req, res, next) => {
 // Export campaign recipient report as CSV
 router.get('/:id/export', async (req, res, next) => {
   try {
-    const [[b]] = await pool.query('SELECT id, name FROM broadcasts WHERE id=?', [req.params.id]);
+    const [[b]] = await pool.query('SELECT id, name FROM broadcasts WHERE id=? AND tenant_id=?', [req.params.id, req.tenantId]);
     if (!b) return res.status(404).json({ error: 'Broadcast not found' });
     const [rows] = await pool.query(
       'SELECT batch_no, name, phone, status, sent_at, error_text FROM broadcast_recipients WHERE broadcast_id=? ORDER BY batch_no, id',
@@ -370,8 +376,11 @@ router.post('/', async (req, res, next) => {
     if (!number_id || !name || !template_id) {
       return res.status(400).json({ error: 'Campaign name, WhatsApp number, and template are required.' });
     }
+    if (!(await assertNumberOwned(req.tenantId, number_id))) {
+      return res.status(404).json({ error: 'WhatsApp number not found.' });
+    }
 
-    const [[t]] = await pool.query('SELECT * FROM templates WHERE id=? AND number_id=?', [template_id, number_id]);
+    const [[t]] = await pool.query('SELECT * FROM templates WHERE id=? AND number_id=? AND tenant_id=?', [template_id, number_id, req.tenantId]);
     if (!t) return res.status(404).json({ error: 'Template not found.' });
     if (t.status !== 'APPROVED') return res.status(400).json({ error: `Template is not approved (${t.status}).` });
 
@@ -405,7 +414,7 @@ router.post('/', async (req, res, next) => {
       if (!uploadData) return res.status(400).json({ error: 'Uploaded file expired. Please upload the Excel/CSV file again.' });
       if (!phone_col) return res.status(400).json({ error: 'Please select the phone number column.' });
       sourceFilename = uploadData.filename;
-      const { valid } = await prepareExcelRecipients(number_id, uploadData, phone_col, name_col);
+      const { valid } = await prepareExcelRecipients(req.tenantId, number_id, uploadData, phone_col, name_col);
       if (!valid.length) {
         return res.status(400).json({ error: 'No valid phone numbers found in the uploaded file (invalid/opted-out rows were skipped).' });
       }
@@ -419,7 +428,7 @@ router.post('/', async (req, res, next) => {
       });
     } else if (source_type === 'campaign') {
       if (!source_campaign_id) return res.status(400).json({ error: 'Please select a previous campaign.' });
-      const { sourceName, valid } = await prepareCampaignRecipients(number_id, source_campaign_id, campaign_filter);
+      const { sourceName, valid } = await prepareCampaignRecipients(req.tenantId, number_id, source_campaign_id, campaign_filter);
       if (!valid.length) {
         return res.status(400).json({ error: 'No eligible recipients found in the selected campaign filter (opted-out users are excluded).' });
       }
@@ -434,7 +443,7 @@ router.post('/', async (req, res, next) => {
         return { contactId: c.contactId, phone: c.phone, name: c.name, params, batchNo: Math.floor(idx / batchSize) + 1 };
       });
     } else {
-      const contacts = await contactsAudience(number_id, aud);
+      const contacts = await contactsAudience(req.tenantId, number_id, aud);
       if (!contacts.length) {
         return res.status(400).json({ error: 'No eligible contacts found in this audience (opted-out contacts are excluded).' });
       }
@@ -449,18 +458,29 @@ router.post('/', async (req, res, next) => {
       });
     }
 
+    // Resolve per-message category + media rate (Client charge + Meta cost) and check wallet balance before launch
+    const { category: tplCat, rate: unitCost, metaCost: unitMetaCost } = await getRateForCategory(req.tenantId, t.category || 'MARKETING', fmt);
+    const walletBal = await getWalletBalance(req.tenantId);
+    const estTotal = Number((preparedRows.length * unitCost).toFixed(2));
+    if (unitCost > 0 && walletBal < unitCost) {
+      return res.status(402).json({
+        code: 'INSUFFICIENT_BALANCE',
+        error: `Insufficient wallet balance (Available: ₹${walletBal.toFixed(2)}, Needed per ${tplCat} msg: ₹${unitCost.toFixed(2)}). Please recharge your wallet first.`,
+      });
+    }
+
     const totalBatches = Math.max(1, Math.ceil(preparedRows.length / batchSize));
     const when = scheduled_at ? new Date(scheduled_at) : null;
     const future = when && when.getTime() > Date.now() + 30000;
 
     const [r] = await pool.query(
       `INSERT INTO broadcasts
-       (number_id, name, template_name, language, body_text, header_media_url, status,
+       (tenant_id, number_id, name, template_name, language, category, unit_cost, unit_meta_cost, body_text, header_media_url, status,
         batch_size, batch_delay_sec, msg_delay_ms, total_batches, batches_completed,
         source_type, source_filename, scheduled_at, created_by)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
-        number_id, String(name).trim(), t.name, t.language, t.body_text, fmt ? header_media_url : null,
+        req.tenantId, number_id, String(name).trim(), t.name, t.language, tplCat, unitCost, unitMetaCost, t.body_text, fmt ? header_media_url : null,
         future ? 'scheduled' : 'running',
         batchSize, batchDelaySec, msgDelayMs, totalBatches, 0,
         source_type === 'excel' ? 'excel' : source_type === 'campaign' ? 'campaign' : 'contacts', sourceFilename,
@@ -485,6 +505,9 @@ router.post('/', async (req, res, next) => {
       id: r.insertId,
       total: insertValues.length,
       total_batches: totalBatches,
+      category: tplCat,
+      unit_cost: unitCost,
+      estimated_cost: estTotal,
       sample: renderTemplate(t.body_text, preparedRows[0].params),
     });
   } catch (e) { next(e); }
@@ -493,11 +516,11 @@ router.post('/', async (req, res, next) => {
 const setStatus = (to, from) => async (req, res, next) => {
   try {
     const [r] = await pool.query(
-      `UPDATE broadcasts SET status=?, next_batch_at=NULL WHERE id=? AND status IN (${from.map(() => '?').join(',')})`,
-      [to, req.params.id, ...from]
+      `UPDATE broadcasts SET status=?, next_batch_at=NULL WHERE id=? AND tenant_id=? AND status IN (${from.map(() => '?').join(',')})`,
+      [to, req.params.id, req.tenantId, ...from]
     );
     if (!r.affectedRows) return res.status(400).json({ error: 'Cannot perform this action in the current status.' });
-    if (to === 'cancelled') await pool.query(`UPDATE broadcasts SET finished_at=NOW() WHERE id=?`, [req.params.id]);
+    if (to === 'cancelled') await pool.query(`UPDATE broadcasts SET finished_at=NOW() WHERE id=? AND tenant_id=?`, [req.params.id, req.tenantId]);
     emitProgress(req.app.get('io'), Number(req.params.id));
     res.json({ ok: true });
   } catch (e) { next(e); }
@@ -509,16 +532,18 @@ router.post('/:id/cancel', setStatus('cancelled', ['running', 'scheduled', 'paus
 
 router.post('/:id/retry-failed', async (req, res, next) => {
   try {
+    const [[own]] = await pool.query('SELECT id FROM broadcasts WHERE id=? AND tenant_id=?', [req.params.id, req.tenantId]);
+    if (!own) return res.status(404).json({ error: 'Broadcast not found.' });
     const [r] = await pool.query(
       `UPDATE broadcast_recipients SET status='pending', error_text=NULL WHERE broadcast_id=? AND status='failed'`,
-      [req.params.id]
+      [own.id]
     );
     if (r.affectedRows) {
       await pool.query(
-        `UPDATE broadcasts SET status='running', next_batch_at=NULL, finished_at=NULL WHERE id=? AND status IN ('done','paused')`,
-        [req.params.id]
+        `UPDATE broadcasts SET status='running', next_batch_at=NULL, finished_at=NULL WHERE id=? AND tenant_id=? AND status IN ('done','paused')`,
+        [own.id, req.tenantId]
       );
-      emitProgress(req.app.get('io'), Number(req.params.id));
+      emitProgress(req.app.get('io'), Number(own.id));
     }
     res.json({ retried: r.affectedRows });
   } catch (e) { next(e); }
@@ -526,9 +551,10 @@ router.post('/:id/retry-failed', async (req, res, next) => {
 
 router.delete('/:id', async (req, res, next) => {
   try {
-    const [[b]] = await pool.query('SELECT status FROM broadcasts WHERE id=?', [req.params.id]);
-    if (b?.status === 'running') return res.status(400).json({ error: 'Pause or cancel the running broadcast before deleting it.' });
-    await pool.query('DELETE FROM broadcasts WHERE id=?', [req.params.id]);
+    const [[b]] = await pool.query('SELECT status FROM broadcasts WHERE id=? AND tenant_id=?', [req.params.id, req.tenantId]);
+    if (!b) return res.status(404).json({ error: 'Broadcast not found.' });
+    if (b.status === 'running') return res.status(400).json({ error: 'Pause or cancel the running broadcast before deleting it.' });
+    await pool.query('DELETE FROM broadcasts WHERE id=? AND tenant_id=?', [req.params.id, req.tenantId]);
     res.json({ ok: true });
   } catch (e) { next(e); }
 });

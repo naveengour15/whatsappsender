@@ -20,7 +20,7 @@ function cooldownLeft(nextAt) {
   return Math.max(0, Math.ceil((new Date(nextAt).getTime() - Date.now()) / 1000));
 }
 
-export default function Broadcasts({ numberId, number, socket }) {
+export default function Broadcasts({ numberId, number, socket, tenant, onOpenWallet }) {
   const [list, setList] = useState([]);
   const [view, setView] = useState(null); // null | 'new' | id
   const [copyFrom, setCopyFrom] = useState(null);
@@ -62,6 +62,8 @@ export default function Broadcasts({ numberId, number, socket }) {
       <NewBroadcast
         numberId={numberId}
         number={number}
+        tenant={tenant}
+        onOpenWallet={onOpenWallet}
         campaigns={list}
         copyFrom={copyFrom}
         onBack={() => { setView(null); setCopyFrom(null); }}
@@ -200,7 +202,7 @@ export default function Broadcasts({ numberId, number, socket }) {
   );
 }
 
-function NewBroadcast({ numberId, number, campaigns = [], copyFrom = null, onBack, onCreated }) {
+function NewBroadcast({ numberId, number, tenant, onOpenWallet, campaigns = [], copyFrom = null, onBack, onCreated }) {
   const [tpls, setTpls] = useState([]);
   const [tags, setTags] = useState([]);
   const [name, setName] = useState(() => (copyFrom ? `${copyFrom.name} (Copy)` : ''));
@@ -356,6 +358,26 @@ function NewBroadcast({ numberId, number, campaigns = [], copyFrom = null, onBac
     ? Math.round((recipientCount * (safeMsgMs + 250)) / 1000 + Math.max(0, totalBatches - 1) * safeDelaySec)
     : 0;
   const estLabel = estSeconds >= 60 ? `~${Math.ceil(estSeconds / 60)} min` : `~${estSeconds}s`;
+
+  const fmt = needsMedia ? String(t.header_format).toUpperCase() : null;
+  const rawTplCat = String(t?.category || 'MARKETING').toUpperCase();
+  const rateKey = rawTplCat === 'MARKETING'
+    ? (fmt === 'IMAGE' ? 'MARKETING_IMAGE' : fmt === 'VIDEO' ? 'MARKETING_VIDEO' : fmt === 'DOCUMENT' ? 'MARKETING_DOCUMENT' : 'MARKETING_TEXT')
+    : rawTplCat;
+  const tplCat = {
+    MARKETING_TEXT: 'Marketing (Text)',
+    MARKETING_IMAGE: 'Marketing (Image)',
+    MARKETING_VIDEO: 'Marketing (Video)',
+    MARKETING_DOCUMENT: 'Marketing (PDF)',
+    UTILITY: 'Utility',
+    AUTHENTICATION: 'Authentication',
+    SERVICE: 'Service (24h)',
+  }[rateKey] || rateKey;
+  const unitRate = Number(tenant?.rates?.[rateKey] ?? tenant?.rates?.[rawTplCat] ?? (rawTplCat === 'UTILITY' || rawTplCat === 'AUTHENTICATION' ? 0.2 : 0.95));
+  const estCost = Number((recipientCount * unitRate).toFixed(2));
+  const walletBal = Number(tenant?.wallet_balance ?? 0);
+  const lowWallet = unitRate > 0 && walletBal < estCost;
+  const zeroWallet = unitRate > 0 && walletBal < unitRate;
 
   async function go(e) {
     e.preventDefault();
@@ -752,19 +774,31 @@ function NewBroadcast({ numberId, number, campaigns = [], copyFrom = null, onBac
               <div className="spotlight-left">
                 <span className="spotlight-orb"><Icon name="broadcast" size={16} /></span>
                 <div>
-                  <div className="spotlight-eyebrow">BATCH EXECUTION PLAN</div>
+                  <div className="spotlight-eyebrow">BATCH PLAN & ESTIMATED WALLET COST ({tplCat} · ₹{unitRate.toFixed(2)}/msg)</div>
                   <div className="spotlight-text">
-                    <strong>{recipientCount}</strong> recipients → <strong>{totalBatches} {totalBatches === 1 ? 'batch' : 'batches'}</strong> of {safeBatchSize} · <strong>{safeDelaySec}s</strong> pause between batches · Est. time {estLabel}
+                    <strong>{recipientCount}</strong> recipients → <strong>{totalBatches} {totalBatches === 1 ? 'batch' : 'batches'}</strong> of {safeBatchSize} ({safeDelaySec}s delay · {estLabel}) · Est. Cost: <strong>₹{estCost.toFixed(2)}</strong> · Wallet: <strong>₹{walletBal.toFixed(2)}</strong>
                   </div>
                 </div>
               </div>
+              {lowWallet && onOpenWallet && (
+                <button type="button" className="spotlight-cta" onClick={onOpenWallet}>
+                  Recharge Wallet <Icon name="chevronRight" size={14} />
+                </button>
+              )}
+            </div>
+          )}
+          {recipientCount > 0 && lowWallet && (
+            <div className="notice bad mt" style={{ marginBottom: 0 }}>
+              {zeroWallet
+                ? `Insufficient wallet balance (₹${walletBal.toFixed(2)}). Recharge at least ₹${unitRate.toFixed(2)} to start sending.`
+                : `Wallet balance (₹${walletBal.toFixed(2)}) is lower than estimated campaign cost (₹${estCost.toFixed(2)}). Campaign will auto-pause when balance runs out.`}
             </div>
           )}
 
           {err && <div className="error mt">{err}</div>}
           <div className="row-end">
             <button type="button" className="btn" onClick={onBack}>Cancel</button>
-            <button className="btn primary" disabled={busy || !t || !recipientCount || (needsMedia && !media)}>
+            <button className="btn primary" disabled={busy || !t || !recipientCount || (needsMedia && !media) || zeroWallet}>
               {busy ? 'Creating Campaign…' : when ? 'Schedule Campaign' : 'Launch Broadcast'}
             </button>
           </div>

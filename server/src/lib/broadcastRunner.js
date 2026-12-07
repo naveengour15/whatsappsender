@@ -1,14 +1,16 @@
 const pool = require('../db');
 const wa = require('./whatsapp');
 const { ensureConversation, renderTemplate } = require('./conversations');
+const { getRateForCategory, debitWallet, creditWallet } = require('./wallet');
 
 let busy = false;
+let lastTenantId = 0; // Fair round-robin pointer across tenants
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function emitProgress(io, broadcastId, extra = {}) {
   try {
     const [[b]] = await pool.query(
-      `SELECT b.id, b.number_id, b.status, b.batch_size, b.batch_delay_sec, b.msg_delay_ms,
+      `SELECT b.id, b.tenant_id, b.number_id, b.status, b.batch_size, b.batch_delay_sec, b.msg_delay_ms,
         b.total_batches, b.batches_completed, b.next_batch_at, b.finished_at,
         COUNT(r.id) AS total,
         COALESCE(SUM(r.status IN ('sent','delivered','read')), 0) AS sent,
@@ -23,7 +25,7 @@ async function emitProgress(io, broadcastId, extra = {}) {
       [broadcastId]
     );
     if (!b) return;
-    io.emit('broadcast:progress', {
+    io.to(`tenant:${b.tenant_id}`).emit('broadcast:progress', {
       ...b,
       total: Number(b.total || 0),
       sent: Number(b.sent || 0),
@@ -39,24 +41,32 @@ async function emitProgress(io, broadcastId, extra = {}) {
 }
 
 async function runOneBatch(io, b) {
+  const tenantId = Number(b.tenant_id || 1);
   const num = await wa.getNumber(b.number_id);
-  if (!num || !num.is_active) {
+  if (!num || Number(num.tenant_id) !== tenantId || !num.is_active) {
     await pool.query(`UPDATE broadcasts SET status='paused', next_batch_at=NULL WHERE id=?`, [b.id]);
     await emitProgress(io, b.id);
     return;
   }
 
   const [[tpl]] = await pool.query(
-    'SELECT header_format FROM templates WHERE number_id=? AND name=? AND language=?',
-    [b.number_id, b.template_name, b.language]
+    'SELECT header_format, category FROM templates WHERE tenant_id=? AND number_id=? AND name=? AND language=?',
+    [tenantId, b.number_id, b.template_name, b.language]
   );
   const fmt = tpl && ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(tpl.header_format) ? tpl.header_format : null;
+  const resolved = await getRateForCategory(tenantId, b.category || tpl?.category || 'MARKETING', fmt);
+  const cat = b.category || resolved.category;
+  const unitCost = b.unit_cost !== null && b.unit_cost !== undefined && Number(b.unit_cost) > 0
+    ? Number(b.unit_cost)
+    : resolved.rate;
+  const unitMetaCost = b.unit_meta_cost !== null && b.unit_meta_cost !== undefined && Number(b.unit_meta_cost) > 0
+    ? Number(b.unit_meta_cost)
+    : resolved.metaCost;
 
   const batchSize = Math.max(1, Math.min(500, Number(b.batch_size || 50)));
   const batchDelaySec = Math.max(0, Math.min(3600, Number(b.batch_delay_sec ?? 15)));
   const msgDelayMs = Math.max(150, Math.min(10000, Number(b.msg_delay_ms || 300)));
 
-  // Find the earliest batch that still has pending recipients
   const [[nextBatchRow]] = await pool.query(
     `SELECT MIN(batch_no) AS batch_no FROM broadcast_recipients WHERE broadcast_id=? AND status='pending'`,
     [b.id]
@@ -80,7 +90,6 @@ async function runOneBatch(io, b) {
 
   if (!recips.length) return;
 
-  // Clear cooldown timestamp while actively sending this batch
   if (b.next_batch_at) {
     await pool.query(`UPDATE broadcasts SET next_batch_at=NULL WHERE id=?`, [b.id]);
   }
@@ -89,10 +98,18 @@ async function runOneBatch(io, b) {
   let processedInBatch = 0;
 
   for (const r of recips) {
-    // Check pause/cancel every 5 messages to avoid redundant DB queries on every single send
     if (processedInBatch % 5 === 0) {
-      const [[cur]] = await pool.query('SELECT status FROM broadcasts WHERE id=?', [b.id]);
-      if (cur?.status !== 'running') {
+      const [[cur]] = await pool.query(
+        `SELECT b.status, t.status AS tenant_status, t.expires_at
+         FROM broadcasts b JOIN tenants t ON t.id = b.tenant_id
+         WHERE b.id=?`,
+        [b.id]
+      );
+      const tenantBlocked = !cur || cur.tenant_status === 'suspended' || (cur.expires_at && new Date(cur.expires_at).getTime() < Date.now());
+      if (cur?.status !== 'running' || tenantBlocked) {
+        if (tenantBlocked && cur?.status === 'running') {
+          await pool.query(`UPDATE broadcasts SET status='paused', next_batch_at=NULL WHERE id=?`, [b.id]);
+        }
         await emitProgress(io, b.id);
         return;
       }
@@ -101,19 +118,37 @@ async function runOneBatch(io, b) {
     let params = [];
     try { params = r.params_json ? JSON.parse(r.params_json) : []; } catch { params = []; }
 
+    // Atomic wallet debit BEFORE calling Meta API (auto-pause campaign if wallet runs out!)
+    let charged = 0;
+    if (unitCost > 0) {
+      const deb = await debitWallet(tenantId, {
+        amount: unitCost,
+        category: cat,
+        refType: 'broadcast',
+        refId: String(b.id),
+        note: `Campaign "${b.name}" → +${r.phone}`,
+        io,
+      });
+      if (!deb.ok) {
+        await pool.query(`UPDATE broadcasts SET status='paused', next_batch_at=NULL WHERE id=?`, [b.id]);
+        await emitProgress(io, b.id, { phase: 'paused', pause_reason: 'INSUFFICIENT_BALANCE' });
+        return;
+      }
+      charged = deb.charged;
+    }
+
     try {
       const resp = await wa.sendTemplate(num, r.phone, b.template_name, b.language, params, fmt ? b.header_media_url : null, fmt);
       const wamid = resp.messages?.[0]?.id || null;
       const now = new Date();
 
       await pool.query(
-        `UPDATE broadcast_recipients SET status='sent', wamid=?, sent_at=? WHERE id=?`,
-        [wamid, now, r.id]
+        `UPDATE broadcast_recipients SET status='sent', wamid=?, cost_charged=?, meta_cost=?, cost_refunded=0, sent_at=? WHERE id=?`,
+        [wamid, charged, unitMetaCost, now, r.id]
       );
 
-      // Record in inbox history cleanly without firing heavy Socket.io publishMessage storms
       try {
-        const { conversationId } = await ensureConversation(b.number_id, { wa_id: r.phone, name: r.name || null });
+        const { conversationId } = await ensureConversation(b.number_id, { wa_id: r.phone, name: r.name || null, tenant_id: tenantId });
         const body = renderTemplate(b.body_text, params);
         const isMetaMedia = fmt && String(b.header_media_url || '').startsWith('media:');
         const mediaParts = isMetaMedia ? String(b.header_media_url).slice(6).split('|') : [];
@@ -121,9 +156,9 @@ async function runOneBatch(io, b) {
         const msgMediaId = isMetaMedia ? mediaParts[0] || null : null;
         const msgFilename = isMetaMedia ? mediaParts[1] || null : null;
         await pool.query(
-          `INSERT IGNORE INTO messages (conversation_id, number_id, wamid, direction, type, body, media_id, filename, status, sent_by, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-          [conversationId, b.number_id, wamid, 'out', msgType, body, msgMediaId, msgFilename, 'sent', b.created_by, now]
+          `INSERT IGNORE INTO messages (tenant_id, conversation_id, number_id, wamid, direction, type, body, media_id, filename, category, cost_charged, meta_cost, cost_refunded, status, sent_by, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [tenantId, conversationId, b.number_id, wamid, 'out', msgType, body, msgMediaId, msgFilename, cat, charged, unitMetaCost, 0, 'sent', b.created_by, now]
         );
         await pool.query(
           'UPDATE conversations SET last_message_text=?, last_message_at=? WHERE id=?',
@@ -133,17 +168,27 @@ async function runOneBatch(io, b) {
         console.error('broadcast inbox log err:', inboxErr.message);
       }
     } catch (e) {
+      // Immediate Meta API failure -> refund wallet automatically
+      if (charged > 0) {
+        await creditWallet(tenantId, {
+          amount: charged,
+          type: 'refund',
+          category: cat,
+          refType: 'broadcast',
+          refId: String(b.id),
+          note: `Auto-refund (${cat}): ${String(e.message || 'Send failed').slice(0, 140)}`,
+          io,
+        });
+      }
       await pool.query(
-        `UPDATE broadcast_recipients SET status='failed', error_text=? WHERE id=?`,
-        [String(e.message || 'Send failed').slice(0, 480), r.id]
+        `UPDATE broadcast_recipients SET status='failed', cost_charged=?, cost_refunded=?, error_text=? WHERE id=?`,
+        [charged, charged > 0 ? 1 : 0, String(e.message || 'Send failed').slice(0, 480), r.id]
       );
-      // Token expired/invalid -> pause campaign immediately
       if (e.meta?.code === 190) {
         await pool.query(`UPDATE broadcasts SET status='paused', next_batch_at=NULL WHERE id=?`, [b.id]);
         await emitProgress(io, b.id, { phase: 'paused' });
         return;
       }
-      // Meta rate limit -> cool down before continuing
       if (e.meta?.code === 130429 || e.meta?.code === 80007 || e.status === 429) {
         const backoff = Math.max(30, batchDelaySec);
         await pool.query(`UPDATE broadcasts SET next_batch_at=? WHERE id=?`, [new Date(Date.now() + backoff * 1000), b.id]);
@@ -154,16 +199,13 @@ async function runOneBatch(io, b) {
 
     processedInBatch++;
 
-    // Throttled live progress update every 5 messages
     if (processedInBatch % 5 === 0) {
       await emitProgress(io, b.id, { current_batch: currentBatch, phase: 'sending' });
     }
 
-    // Gentle pacing so Node event loop and MySQL stay light
     await sleep(msgDelayMs);
   }
 
-  // Batch finished! Calculate remaining pending rows & completed batches
   const [[rem]] = await pool.query(
     `SELECT
       SUM(status='pending') AS pending_all,
@@ -184,7 +226,6 @@ async function runOneBatch(io, b) {
     return;
   }
 
-  // Only mark this batch completed and start cooldown when all recipients of this batch are processed
   if (pendingInBatch === 0) {
     const [[doneBatches]] = await pool.query(
       `SELECT COUNT(*) AS c FROM (
@@ -210,19 +251,37 @@ async function tick(io) {
   busy = true;
   try {
     const now = new Date();
-    // Promote due scheduled campaigns to running
+    // Promote due scheduled campaigns for active (non-suspended, non-expired) tenants
     await pool.query(
-      `UPDATE broadcasts SET status='running', next_batch_at=NULL WHERE status='scheduled' AND scheduled_at <= ?`,
-      [now]
+      `UPDATE broadcasts b
+       JOIN tenants t ON t.id = b.tenant_id
+       SET b.status='running', b.next_batch_at=NULL
+       WHERE b.status='scheduled' AND b.scheduled_at <= ?
+         AND t.status != 'suspended' AND (t.expires_at IS NULL OR t.expires_at > ?)`,
+      [now, now]
     );
-    // Pick ONE due running campaign at a time to keep CPU/RAM and MySQL connections minimal
-    const [list] = await pool.query(
-      `SELECT * FROM broadcasts
-       WHERE status='running' AND (next_batch_at IS NULL OR next_batch_at <= ?)
-       ORDER BY id ASC LIMIT 1`,
-      [now]
+
+    // Fair round-robin across tenants: pick next tenant_id > lastTenantId, else wrap around
+    const eligibleSql = `SELECT b.* FROM broadcasts b
+       JOIN tenants t ON t.id = b.tenant_id
+       WHERE b.status='running'
+         AND (b.next_batch_at IS NULL OR b.next_batch_at <= ?)
+         AND t.status != 'suspended'
+         AND (t.expires_at IS NULL OR t.expires_at > ?)`;
+
+    let [list] = await pool.query(
+      `${eligibleSql} AND b.tenant_id > ? ORDER BY b.tenant_id ASC, b.id ASC LIMIT 1`,
+      [now, now, lastTenantId]
     );
+    if (!list.length) {
+      [list] = await pool.query(
+        `${eligibleSql} ORDER BY b.tenant_id ASC, b.id ASC LIMIT 1`,
+        [now, now]
+      );
+    }
+
     if (list.length) {
+      lastTenantId = Number(list[0].tenant_id || 0);
       await runOneBatch(io, list[0]);
     }
   } catch (e) {

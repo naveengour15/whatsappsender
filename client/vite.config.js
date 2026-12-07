@@ -9,6 +9,7 @@ export default defineConfig({
     proxy: {
       '/api': target,
       '/webhook': target,
+      '/uploads': target,
       '/socket.io': { target, ws: true },
     },
   },

@@ -1,16 +1,20 @@
 const express = require('express');
 const pool = require('../db');
-const { requireAuth } = require('../lib/auth');
+const { requireAuth, requireTenant } = require('../lib/auth');
+const { assertNumberOwned } = require('../lib/tenant');
 
 const router = express.Router();
-router.use(requireAuth);
+router.use(requireAuth, requireTenant);
 
 router.get('/', async (req, res, next) => {
   try {
     const numberId = req.query.number_id ? Number(req.query.number_id) : null;
-    const whereNum = numberId ? 'WHERE number_id=?' : '';
-    const andNum = numberId ? 'AND number_id=?' : '';
-    const args = numberId ? [numberId] : [];
+    if (numberId && !(await assertNumberOwned(req.tenantId, numberId))) {
+      return res.status(404).json({ error: 'Number not found.' });
+    }
+
+    const baseCond = numberId ? 'tenant_id=? AND number_id=?' : 'tenant_id=?';
+    const args = numberId ? [req.tenantId, numberId] : [req.tenantId];
 
     const [[msgToday]] = await pool.query(
       `SELECT
@@ -18,8 +22,15 @@ router.get('/', async (req, res, next) => {
         COALESCE(SUM(direction='in'), 0) AS inbound,
         COALESCE(SUM(direction='out'), 0) AS outbound
        FROM messages
-       WHERE created_at >= CURDATE() ${andNum}`,
+       WHERE created_at >= CURDATE() AND ${baseCond}`,
       args
+    );
+
+    const [[msgMonth]] = await pool.query(
+      `SELECT COUNT(*) AS outbound_month
+       FROM messages
+       WHERE tenant_id=? AND direction='out' AND created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')`,
+      [req.tenantId]
     );
 
     const [[msgAll]] = await pool.query(
@@ -28,7 +39,7 @@ router.get('/', async (req, res, next) => {
         COALESCE(SUM(direction='in'), 0) AS inbound,
         COALESCE(SUM(direction='out'), 0) AS outbound,
         COALESCE(SUM(status='failed'), 0) AS failed
-       FROM messages ${whereNum}`,
+       FROM messages WHERE ${baseCond}`,
       args
     );
 
@@ -37,7 +48,7 @@ router.get('/', async (req, res, next) => {
         COUNT(*) AS total,
         COALESCE(SUM(unread_count), 0) AS unread,
         COALESCE(SUM(last_inbound_at >= (NOW() - INTERVAL 24 HOUR)), 0) AS open_windows
-       FROM conversations ${whereNum}`,
+       FROM conversations WHERE ${baseCond}`,
       args
     );
 
@@ -45,7 +56,7 @@ router.get('/', async (req, res, next) => {
       `SELECT
         COUNT(*) AS total,
         COALESCE(SUM(opted_out=1), 0) AS opted_out
-       FROM contacts ${whereNum}`,
+       FROM contacts WHERE ${baseCond}`,
       args
     );
 
@@ -53,7 +64,7 @@ router.get('/', async (req, res, next) => {
       `SELECT
         COUNT(*) AS total,
         COALESCE(SUM(status='APPROVED'), 0) AS approved
-       FROM templates ${whereNum}`,
+       FROM templates WHERE ${baseCond}`,
       args
     );
 
@@ -61,7 +72,7 @@ router.get('/', async (req, res, next) => {
       `SELECT
         COUNT(*) AS total,
         COALESCE(SUM(status IN ('running','scheduled')), 0) AS active
-       FROM broadcasts ${whereNum}`,
+       FROM broadcasts WHERE ${baseCond}`,
       args
     );
 
@@ -72,11 +83,10 @@ router.get('/', async (req, res, next) => {
         COALESCE(SUM(br.status='read'), 0) AS read_count
        FROM broadcast_recipients br
        JOIN broadcasts b ON b.id = br.broadcast_id
-       ${numberId ? 'WHERE b.number_id=?' : ''}`,
+       WHERE ${numberId ? 'b.tenant_id=? AND b.number_id=?' : 'b.tenant_id=?'}`,
       args
     );
 
-    // 7-day daily message trend
     const [trendRows] = await pool.query(
       `SELECT
         DATE_FORMAT(created_at, '%Y-%m-%d') AS day,
@@ -84,7 +94,7 @@ router.get('/', async (req, res, next) => {
         COALESCE(SUM(direction='out'), 0) AS outbound,
         COUNT(*) AS total
        FROM messages
-       WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 6 DAY) ${andNum}
+       WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 6 DAY) AND ${baseCond}
        GROUP BY DATE_FORMAT(created_at, '%Y-%m-%d')
        ORDER BY day ASC`,
       args
@@ -106,7 +116,6 @@ router.get('/', async (req, res, next) => {
       });
     }
 
-    // Per-number overview
     const [numbers] = await pool.query(
       `SELECT n.id, n.label, n.display_phone, n.is_active, n.subscribed,
         (SELECT COUNT(*) FROM contacts c WHERE c.number_id=n.id) AS contacts,
@@ -114,17 +123,18 @@ router.get('/', async (req, res, next) => {
         (SELECT COALESCE(SUM(cv.unread_count),0) FROM conversations cv WHERE cv.number_id=n.id) AS unread,
         (SELECT COUNT(*) FROM messages m WHERE m.number_id=n.id AND m.created_at >= CURDATE()) AS today_msgs
        FROM wa_numbers n
-       ORDER BY n.id`
+       WHERE n.tenant_id=?
+       ORDER BY n.id`,
+      [req.tenantId]
     );
 
-    // Recent conversations
     const [recent] = await pool.query(
       `SELECT cv.id, cv.number_id, cv.last_message_text, cv.last_message_at, cv.last_inbound_at, cv.unread_count,
         ct.name, ct.wa_id, n.label AS number_label
        FROM conversations cv
        JOIN contacts ct ON ct.id = cv.contact_id
        JOIN wa_numbers n ON n.id = cv.number_id
-       ${numberId ? 'WHERE cv.number_id=?' : ''}
+       WHERE ${numberId ? 'cv.tenant_id=? AND cv.number_id=?' : 'cv.tenant_id=?'}
        ORDER BY COALESCE(cv.last_message_at, cv.created_at) DESC
        LIMIT 8`,
       args
@@ -135,6 +145,7 @@ router.get('/', async (req, res, next) => {
         messages_today: Number(msgToday.total || 0),
         inbound_today: Number(msgToday.inbound || 0),
         outbound_today: Number(msgToday.outbound || 0),
+        outbound_month: Number(msgMonth.outbound_month || 0),
         messages_total: Number(msgAll.total || 0),
         inbound_total: Number(msgAll.inbound || 0),
         outbound_total: Number(msgAll.outbound || 0),

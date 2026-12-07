@@ -1,12 +1,16 @@
 const express = require('express');
 const { Readable } = require('stream');
-const { requireAuth } = require('../lib/auth');
+const { requireAuth, requireTenant } = require('../lib/auth');
+const { assertNumberOwned } = require('../lib/tenant');
 const wa = require('../lib/whatsapp');
 
 const router = express.Router();
+router.use(requireAuth, requireTenant);
 
-router.get('/:numberId/:mediaId', requireAuth, async (req, res) => {
+router.get('/:numberId/:mediaId', async (req, res) => {
   try {
+    const owned = await assertNumberOwned(req.tenantId, req.params.numberId);
+    if (!owned) return res.sendStatus(404);
     const n = await wa.getNumber(req.params.numberId);
     if (!n) return res.sendStatus(404);
     const { response, mime } = await wa.fetchMedia(n, req.params.mediaId);

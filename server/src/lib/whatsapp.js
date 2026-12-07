@@ -91,13 +91,57 @@ async function listTemplates(n) {
   const out = [];
   let after = '';
   for (let i = 0; i < 20; i++) {
-    const d = await graph(n.token, `/${n.waba_id}/message_templates?limit=100&fields=id,name,language,status,category,components${after}`);
+    const d = await graph(n.token, `/${n.waba_id}/message_templates?limit=100&fields=id,name,language,status,category,components,rejected_reason${after}`);
     out.push(...(d.data || []));
     const next = d.paging?.cursors?.after;
     if (!d.paging?.next || !next) break;
     after = `&after=${encodeURIComponent(next)}`;
   }
   return out;
+}
+
+const appIdCache = new Map();
+async function resolveMetaAppId(token) {
+  if (process.env.META_APP_ID && String(process.env.META_APP_ID).trim()) {
+    return String(process.env.META_APP_ID).trim();
+  }
+  const cacheKey = String(token || '').slice(0, 24);
+  if (appIdCache.has(cacheKey)) return appIdCache.get(cacheKey);
+  const info = await graph(token, '/app?fields=id');
+  if (!info?.id) {
+    throw new Error('Could not determine Meta App ID. Please set META_APP_ID in server/.env.');
+  }
+  appIdCache.set(cacheKey, String(info.id));
+  return String(info.id);
+}
+
+// Meta Resumable Upload API: returns the `h:` handle required for IMAGE/VIDEO/DOCUMENT template headers
+async function uploadTemplateSample(n, buffer, mime, filename) {
+  const appId = await resolveMetaAppId(n.token);
+  const safeName = String(filename || 'sample').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120);
+  const qs = new URLSearchParams({
+    file_name: safeName,
+    file_length: String(buffer.length),
+    file_type: mime,
+  });
+  const sess = await graph(n.token, `/${appId}/uploads?${qs}`, { method: 'POST' });
+  if (!sess?.id) throw new Error('Meta did not return an upload session ID.');
+
+  const r = await fetch(`${base()}/${sess.id}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `OAuth ${n.token}`,
+      file_offset: '0',
+      'Content-Type': 'application/octet-stream',
+    },
+    body: buffer,
+    signal: AbortSignal.timeout(30000),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.h) {
+    throw new Error(data?.error?.error_user_msg || data?.error?.message || `Meta sample upload failed (${r.status})`);
+  }
+  return data.h;
 }
 
 const deleteTemplate = (n, name) =>
@@ -114,5 +158,6 @@ async function fetchMedia(n, mediaId) {
 
 module.exports = {
   getNumber, getNumberInfo, subscribeWaba, registerNumber,
-  sendText, sendMedia, sendTemplate, listTemplates, createTemplate, deleteTemplate, uploadMedia, mediaKind, fetchMedia,
+  sendText, sendMedia, sendTemplate, listTemplates, createTemplate, deleteTemplate,
+  uploadMedia, uploadTemplateSample, resolveMetaAppId, mediaKind, fetchMedia,
 };

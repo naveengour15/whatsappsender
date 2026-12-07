@@ -19,10 +19,21 @@ io.use((socket, next) => {
   catch { next(new Error('unauthorized')); }
 });
 
+// Per-tenant Socket.io room isolation (zero cross-tenant leakage)
+io.on('connection', (socket) => {
+  if (socket.user?.tenant_id) {
+    socket.join(`tenant:${socket.user.tenant_id}`);
+  }
+  if (socket.user?.role === 'super_admin') {
+    socket.join('super_admin');
+  }
+});
+
 app.use(cors());
-app.use('/webhook', require('./routes/webhook')); // raw body chahiye, json parser se pehle
+app.use('/webhook', require('./routes/webhook')); // raw body required before json parser
 app.use(express.json());
 app.use('/api/auth', require('./routes/auth'));
+app.use('/api/public', require('./routes/public'));
 app.use('/api/numbers', require('./routes/numbers'));
 app.use('/api/conversations', require('./routes/conversations'));
 app.use('/api/media', require('./routes/media'));
@@ -32,10 +43,15 @@ app.use('/api/users', require('./routes/users'));
 app.use('/api/quick-replies', require('./routes/quickreplies'));
 app.use('/api/broadcasts', require('./routes/broadcasts'));
 app.use('/api/dashboard', require('./routes/dashboard'));
+app.use('/api/billing', require('./routes/billing'));
+app.use('/api/super', require('./routes/superadmin'));
+
+// Serve uploaded white-label client logos
+app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
-// Production: built React app yahin se serve hoga
+// Production: serve built React app
 const dist = path.join(__dirname, '..', '..', 'client', 'dist');
 if (fs.existsSync(dist)) {
   app.use(express.static(dist));
@@ -47,14 +63,39 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: err.message || 'Server error' });
 });
 
-async function seedAdmin() {
-  const [[{ c }]] = await pool.query('SELECT COUNT(*) c FROM users');
-  if (c > 0) return;
-  const email = (process.env.ADMIN_EMAIL || '').toLowerCase();
-  if (!email || !process.env.ADMIN_PASSWORD) return console.warn('ADMIN_EMAIL / ADMIN_PASSWORD set nahi, admin nahi bana');
-  await pool.query('INSERT INTO users (name,email,password_hash,role) VALUES (?,?,?,?)', [
-    process.env.ADMIN_NAME || 'Admin', email, await bcrypt.hash(process.env.ADMIN_PASSWORD, 10), 'admin']);
-  console.log(`Admin ban gaya: ${email}`);
+async function seedBootstrap() {
+  // Ensure default tenant #1 exists
+  const [[{ tc }]] = await pool.query('SELECT COUNT(*) tc FROM tenants');
+  if (tc === 0) {
+    const [[ent]] = await pool.query(`SELECT id FROM plans WHERE name='Enterprise' LIMIT 1`);
+    await pool.query(`INSERT INTO tenants (id, name, slug, plan_id, status) VALUES (1, 'Default Workspace', 'default', ?, 'active')`, [ent?.id || null]);
+  }
+
+  // Seed initial workspace admin if no tenant users exist
+  const [[{ c }]] = await pool.query(`SELECT COUNT(*) c FROM users WHERE role != 'super_admin'`);
+  if (c === 0) {
+    const email = (process.env.ADMIN_EMAIL || '').toLowerCase().trim();
+    if (email && process.env.ADMIN_PASSWORD) {
+      await pool.query('INSERT INTO users (tenant_id,name,email,password_hash,role) VALUES (?,?,?,?,?)', [
+        1, process.env.ADMIN_NAME || 'Admin', email, await bcrypt.hash(process.env.ADMIN_PASSWORD, 10), 'admin',
+      ]);
+      console.log(`Admin created: ${email}`);
+    } else {
+      console.warn('ADMIN_EMAIL / ADMIN_PASSWORD not set, skipping initial admin seed');
+    }
+  }
+
+  // Optional: seed Super Admin from env if configured and none exists yet
+  const superEmail = (process.env.SUPER_ADMIN_EMAIL || '').toLowerCase().trim();
+  if (superEmail && process.env.SUPER_ADMIN_PASSWORD) {
+    const [[{ sc }]] = await pool.query(`SELECT COUNT(*) sc FROM users WHERE role='super_admin'`);
+    if (sc === 0) {
+      await pool.query('INSERT IGNORE INTO users (tenant_id,name,email,password_hash,role) VALUES (?,?,?,?,?)', [
+        null, process.env.SUPER_ADMIN_NAME || 'Super Admin', superEmail, await bcrypt.hash(process.env.SUPER_ADMIN_PASSWORD, 10), 'super_admin',
+      ]);
+      console.log(`Super Admin created: ${superEmail}`);
+    }
+  }
 }
 
 process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err?.message || err));
@@ -62,7 +103,7 @@ process.on('uncaughtException', (err) => console.error('Uncaught exception:', er
 
 const port = Number(process.env.PORT || 4000);
 (async () => {
-  await seedAdmin();
+  await seedBootstrap();
   await pool.query('DELETE FROM webhook_logs WHERE created_at < (NOW() - INTERVAL 14 DAY)');
   require('./lib/broadcastRunner').start(io);
   server.listen(port, () => console.log(`FSR WhatsApp Sender server :${port}`));

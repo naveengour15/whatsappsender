@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { api, setToken } from './api.js';
 import { Icon } from './ui.jsx';
 
-export default function Login({ onDone }) {
+export default function Login({ onDone, onBackHome }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [err, setErr] = useState('');
@@ -39,6 +39,11 @@ export default function Login({ onDone }) {
         <button className="btn primary login-submit" disabled={busy}>
           {busy ? 'Signing in…' : <>Sign In <Icon name="chevronRight" size={16} /></>}
         </button>
+        {onBackHome && (
+          <button type="button" className="btn-link" style={{ alignSelf: 'center', marginTop: 4 }} onClick={onBackHome}>
+            ← Back to Home
+          </button>
+        )}
       </form>
     </div>
   );
