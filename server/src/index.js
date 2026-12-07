@@ -87,13 +87,19 @@ async function seedBootstrap() {
 
   // Optional: seed Super Admin from env if configured and none exists yet
   const superEmail = (process.env.SUPER_ADMIN_EMAIL || '').toLowerCase().trim();
-  if (superEmail && process.env.SUPER_ADMIN_PASSWORD) {
+  const superPass = String(process.env.SUPER_ADMIN_PASSWORD || '').trim();
+  if (superEmail && superPass) {
     const [[{ sc }]] = await pool.query(`SELECT COUNT(*) sc FROM users WHERE role='super_admin'`);
     if (sc === 0) {
-      await pool.query('INSERT IGNORE INTO users (tenant_id,name,email,password_hash,role) VALUES (?,?,?,?,?)', [
-        null, process.env.SUPER_ADMIN_NAME || 'Super Admin', superEmail, await bcrypt.hash(process.env.SUPER_ADMIN_PASSWORD, 10), 'super_admin',
-      ]);
-      console.log(`Super Admin created: ${superEmail}`);
+      const [[dup]] = await pool.query('SELECT id FROM users WHERE email=? LIMIT 1', [superEmail]);
+      if (dup) {
+        console.warn(`Super Admin seed skipped: email "${superEmail}" already exists as non-super user. Run "npm run superadmin:sync" to promote/reset.`);
+      } else {
+        await pool.query('INSERT INTO users (tenant_id,name,email,password_hash,role) VALUES (?,?,?,?,?)', [
+          null, process.env.SUPER_ADMIN_NAME || 'Super Admin', superEmail, await bcrypt.hash(superPass, 10), 'super_admin',
+        ]);
+        console.log(`Super Admin created: ${superEmail}`);
+      }
     }
   }
 }
