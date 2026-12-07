@@ -4,6 +4,21 @@ import { Icon } from './ui.jsx';
 
 const fmtInr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+
+function validateMobile(digits, cc) {
+  const cleanCc = String(cc || '91').replace(/\D+/g, '');
+  if (!digits || digits.length < 10 || digits.length > 15) {
+    return 'Please enter a valid WhatsApp mobile number (10–15 digits).';
+  }
+  if (cleanCc === '91' && !/^91[6-9]\d{9}$/.test(digits)) {
+    return 'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.';
+  }
+  return null;
+}
+
 function loadRazorpayScript() {
   return new Promise((resolve) => {
     if (window.Razorpay) return resolve(true);
@@ -129,8 +144,9 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
     setErr('');
     setInfo('');
     const digits = cleanLocalDigits();
-    if (digits.length < 10 || digits.length > 15) {
-      setErr('Please enter a valid WhatsApp mobile number (10–15 digits).');
+    const phoneErr = validateMobile(digits, countryCode);
+    if (phoneErr) {
+      setErr(phoneErr);
       return;
     }
 
@@ -197,6 +213,16 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
       setErr('Please enter your Company / Business Name.');
       return;
     }
+    const cleanGst = gstin.trim().toUpperCase();
+    if (!cleanGst || !GSTIN_RE.test(cleanGst)) {
+      setErr('Please enter a valid 15-character GST Number (e.g. 27ABCDE1234F1Z5).');
+      return;
+    }
+    const cleanPan = panNumber.trim().toUpperCase();
+    if (cleanPan && !PAN_RE.test(cleanPan)) {
+      setErr('Invalid PAN Number format (expected 10 characters, e.g. ABCDE1234F).');
+      return;
+    }
     setStep(3);
   }
 
@@ -225,8 +251,17 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
       setErr('Please verify your WhatsApp mobile number with OTP first.');
       return;
     }
-    if (!fullName.trim() || !email.trim().includes('@')) {
-      setErr('Please enter your Full Name and a valid Business Email.');
+    if (!fullName.trim()) {
+      setErr('Please enter your Full Name.');
+      return;
+    }
+    if (!EMAIL_RE.test(email.trim().toLowerCase())) {
+      setErr('Please enter a valid Business Email address (e.g. rahul@company.com).');
+      return;
+    }
+    if (!GSTIN_RE.test(gstin.trim().toUpperCase())) {
+      setStep(2);
+      setErr('Please enter a valid 15-character GST Number (e.g. 27ABCDE1234F1Z5).');
       return;
     }
     if (password.length < 6) {
@@ -452,6 +487,11 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                           autoFocus
                           required
                         />
+                        {mobile.trim() && (
+                          <small className={validateMobile(cleanLocalDigits(), countryCode) ? 'bad-text' : 'ok-txt'}>
+                            {validateMobile(cleanLocalDigits(), countryCode) || 'Valid WhatsApp number ✓'}
+                          </small>
+                        )}
                       </label>
                     </div>
 
@@ -574,12 +614,17 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                     </select>
                   </label>
                   <label>
-                    GST Number (optional)
+                    GST Number *
                     <input
                       value={gstin}
                       onChange={(e) => setGstin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15))}
                       placeholder="27ABCDE1234F1Z5"
+                      maxLength={15}
+                      required
                     />
+                    <small className={gstin ? (GSTIN_RE.test(gstin) ? 'ok-txt' : 'bad-text') : 'muted'}>
+                      {gstin ? (GSTIN_RE.test(gstin) ? 'Valid 15-char GSTIN ✓' : 'Must be valid 15-char GSTIN (e.g. 27ABCDE1234F1Z5)') : 'Required · 15-char Indian GSTIN'}
+                    </small>
                   </label>
                   <label>
                     PAN Number (optional)
@@ -650,6 +695,11 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                       placeholder="rahul@company.com"
                       required
                     />
+                    {email.trim() && (
+                      <small className={EMAIL_RE.test(email.trim().toLowerCase()) ? 'ok-txt' : 'bad-text'}>
+                        {EMAIL_RE.test(email.trim().toLowerCase()) ? 'Valid email ✓' : 'Enter a valid email (e.g. rahul@company.com)'}
+                      </small>
+                    )}
                   </label>
                   <label>
                     Create Password (6+ chars) *

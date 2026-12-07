@@ -23,6 +23,21 @@ const router = express.Router();
 
 const jwtSecret = () => process.env.JWT_SECRET || 'dev-secret';
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+
+function validateMobileNumber(cleanPhone, countryCode = '91') {
+  const cc = String(countryCode || '91').replace(/\D+/g, '');
+  if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 15) {
+    return 'Please enter a valid WhatsApp mobile number (10–15 digits).';
+  }
+  if (cc === '91' && !/^91[6-9]\d{9}$/.test(cleanPhone)) {
+    return 'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.';
+  }
+  return null;
+}
+
 function hashOtp(phone, code) {
   return crypto.createHmac('sha256', jwtSecret()).update(`${phone}:${code}`).digest('hex');
 }
@@ -141,8 +156,9 @@ router.post('/onboarding/send-otp', async (req, res) => {
 
     const { country_code = '91', mobile, phone } = req.body || {};
     const cleanPhone = normalizePhone(phone || mobile, country_code);
-    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
-      return res.status(400).json({ error: 'Please enter a valid WhatsApp mobile number (10–15 digits).' });
+    const phoneErr = validateMobileNumber(cleanPhone, country_code);
+    if (phoneErr) {
+      return res.status(400).json({ error: phoneErr });
     }
 
     // 30-second resend cooldown per phone number
@@ -282,8 +298,21 @@ router.post('/onboarding/complete', async (req, res, next) => {
     const cleanVol = String(monthly_volume || '').trim().slice(0, 60) || null;
     const cleanMsg = String(message || '').trim().slice(0, 1500) || null;
 
-    if (!cleanName || cleanPhone.length < 10 || !cleanEmail.includes('@') || !cleanBiz) {
-      return res.status(400).json({ error: 'Please fill Business Name, Full Name, valid Mobile Number, and Business Email.' });
+    if (!cleanName || !cleanBiz) {
+      return res.status(400).json({ error: 'Please fill Business Name and Full Name.' });
+    }
+    const phoneErr = validateMobileNumber(cleanPhone, country_code);
+    if (phoneErr) {
+      return res.status(400).json({ error: phoneErr });
+    }
+    if (!EMAIL_RE.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid Business Email address (e.g. name@company.com).' });
+    }
+    if (!cleanGst || !GSTIN_RE.test(cleanGst)) {
+      return res.status(400).json({ error: 'Valid 15-character GST Number is required (e.g. 27ABCDE1234F1Z5).' });
+    }
+    if (cleanPan && !PAN_RE.test(cleanPan)) {
+      return res.status(400).json({ error: 'Invalid PAN Number format (expected 10 chars, e.g. ABCDE1234F).' });
     }
     if (cleanPassword.length < 6) {
       return res.status(400).json({ error: 'Please create a password of at least 6 characters.' });
