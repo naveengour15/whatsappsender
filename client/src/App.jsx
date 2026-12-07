@@ -108,6 +108,10 @@ export default function App() {
         <OnboardingPage
           onBackHome={() => { window.location.hash = '#/'; setPublicView('landing'); }}
           onGoLogin={() => { window.location.hash = '#/login'; setPublicView('login'); }}
+          onDone={(u) => {
+            window.location.hash = '#/dashboard';
+            setUser(u);
+          }}
         />
       );
     }
@@ -170,6 +174,16 @@ function Shell({ user, onLogout, onExitImpersonate, onTenantUpdated }) {
   const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
   const [notifPerm, setNotifPerm] = useState(() => getNotifPermission());
   const [toast, setToast] = useState(null);
+  const [welcomeBanner, setWelcomeBanner] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('fsr_welcome_banner');
+      if (raw) {
+        sessionStorage.removeItem('fsr_welcome_banner');
+        return JSON.parse(raw);
+      }
+    } catch { /* ignore */ }
+    return null;
+  });
 
   const pageRef = useRef(page);
   const numberIdRef = useRef(numberId);
@@ -507,6 +521,23 @@ function Shell({ user, onLogout, onExitImpersonate, onTenantUpdated }) {
         {!onExitImpersonate && daysLeft !== null && daysLeft <= 7 && (
           <div className="expiry-bar">
             <span>Subscription {daysLeft <= 0 ? 'has expired' : `expires in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`}. Contact your provider to renew ({tenant?.plan_name}).</span>
+          </div>
+        )}
+        {welcomeBanner && (
+          <div className="notice ok" style={{ margin: '12px 18px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <div>
+              <strong>{welcomeBanner.title}</strong>
+              {welcomeBanner.ref ? ` (${welcomeBanner.ref})` : ''}
+              {welcomeBanner.msg && <div style={{ fontSize: 13, marginTop: 2 }}>{welcomeBanner.msg}</div>}
+              {welcomeBanner.whatsapp_sent && (
+                <div style={{ fontSize: 12.5, marginTop: 3, fontWeight: 600 }}>
+                  Confirmation message sent on WhatsApp ({welcomeBanner.phone}) ✓
+                </div>
+              )}
+            </div>
+            <button type="button" className="icon-btn" onClick={() => setWelcomeBanner(null)} aria-label="Dismiss">
+              <Icon name="close" size={16} />
+            </button>
           </div>
         )}
         <div className="mobile-bar">

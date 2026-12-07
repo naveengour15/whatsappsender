@@ -1,7 +1,11 @@
 const express = require('express');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
+const { sign } = require('../lib/auth');
+const { getTenantWithPlan } = require('../lib/tenant');
+const { getTenantRates } = require('../lib/wallet');
 const {
   normalizePhone,
   getSystemWaConfig,
@@ -16,6 +20,24 @@ const jwtSecret = () => process.env.JWT_SECRET || 'dev-secret';
 
 function hashOtp(phone, code) {
   return crypto.createHmac('sha256', jwtSecret()).update(`${phone}:${code}`).digest('hex');
+}
+
+function slugify(input) {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 50) || 'workspace';
+}
+
+async function uniqueSlug(conn, base) {
+  const s = slugify(base);
+  for (let i = 0; i < 20; i++) {
+    const candidate = i === 0 ? s : `${s}-${Math.floor(100 + Math.random() * 900)}`;
+    const [[dup]] = await conn.query('SELECT id FROM tenants WHERE slug=?', [candidate]);
+    if (!dup) return candidate;
+  }
+  return `${s}-${Date.now().toString(36)}`;
 }
 
 // Simple in-memory rate limiters
@@ -51,6 +73,7 @@ router.get('/onboarding-config', async (req, res) => {
     res.json({
       company_name: cfg.company_name,
       whatsapp_otp_enabled: cfg.enabled,
+      system_wa_configured: cfg.configured,
       display_phone: cfg.display_phone || '',
       screen_success_title: cfg.screen_success_title,
       screen_success_msg: cfg.screen_success_msg,
@@ -59,9 +82,10 @@ router.get('/onboarding-config', async (req, res) => {
     res.json({
       company_name: 'FSR WhatsApp Cloud',
       whatsapp_otp_enabled: false,
+      system_wa_configured: false,
       display_phone: '',
-      screen_success_title: 'Onboarding Request Submitted!',
-      screen_success_msg: 'Our team has received your onboarding details and will contact you shortly.',
+      screen_success_title: 'Onboarding Complete!',
+      screen_success_msg: 'Your WhatsApp Business workspace is active and ready to use.',
     });
   }
 });
@@ -75,8 +99,15 @@ router.post('/onboarding/send-otp', async (req, res) => {
     }
 
     const cfg = await getSystemWaConfig(false);
+    if (!cfg.configured) {
+      return res.status(400).json({
+        error: 'System WhatsApp is not configured yet. Please configure Phone Number ID & Access Token in Super Admin -> System WhatsApp.',
+      });
+    }
     if (!cfg.enabled) {
-      return res.status(400).json({ error: 'WhatsApp OTP verification is currently disabled by administrator.' });
+      return res.status(400).json({
+        error: 'WhatsApp OTP verification is currently paused in Super Admin -> System WhatsApp.',
+      });
     }
 
     const { country_code = '91', mobile, phone } = req.body || {};
@@ -108,7 +139,6 @@ router.post('/onboarding/send-otp', async (req, res) => {
     try {
       await sendSystemOtp(cleanPhone, code);
     } catch (waErr) {
-      // Remove unsent OTP record so user can immediately retry without cooldown
       await pool.query('DELETE FROM onboarding_otps WHERE id=?', [ins.insertId]).catch(() => {});
       return res.status(400).json({
         error: `Could not send WhatsApp OTP: ${waErr.message}`,
@@ -195,16 +225,17 @@ router.post('/onboarding/verify-otp', async (req, res) => {
   }
 });
 
-// Step 3 -> Step 4: Final Onboarding Request submission + WhatsApp Success Message
-router.post('/leads', async (req, res, next) => {
+// Step 3 -> Instant Direct Client Onboarding + Auto-Login + WhatsApp Success Message
+router.post('/onboarding/complete', async (req, res, next) => {
+  const conn = await pool.getConnection();
   try {
     const ip = getClientIp(req);
-    if (!checkLimit(leadHits, ip, 8, 15 * 60 * 1000)) {
+    if (!checkLimit(leadHits, ip, 10, 15 * 60 * 1000)) {
       return res.status(429).json({ error: 'Too many requests. Please try again in a few minutes.' });
     }
 
     const {
-      full_name, country_code = '91', mobile, email,
+      full_name, country_code = '91', mobile, email, password,
       business_name, industry, gstin, pan_number, business_address,
       website, monthly_volume, message, verify_token,
     } = req.body || {};
@@ -212,58 +243,96 @@ router.post('/leads', async (req, res, next) => {
     const cleanName = String(full_name || '').trim().slice(0, 120);
     const cleanPhone = normalizePhone(mobile, country_code);
     const cleanEmail = String(email || '').trim().toLowerCase().slice(0, 150);
+    const cleanPassword = String(password || '');
     const cleanBiz = String(business_name || '').trim().slice(0, 160);
-    const cleanGst = String(gstin || '').trim().toUpperCase().slice(0, 32) || null;
+    const cleanGst = String(gstin || '').trim().toUpperCase().slice(0, 30) || null;
     const cleanPan = String(pan_number || '').trim().toUpperCase().slice(0, 20) || null;
     const cleanAddr = String(business_address || '').trim().slice(0, 500) || null;
+    const cleanSite = String(website || '').trim().slice(0, 255) || null;
+    const cleanInd = String(industry || '').trim().slice(0, 80) || null;
+    const cleanVol = String(monthly_volume || '').trim().slice(0, 60) || null;
+    const cleanMsg = String(message || '').trim().slice(0, 1500) || null;
 
     if (!cleanName || cleanPhone.length < 10 || !cleanEmail.includes('@') || !cleanBiz) {
-      return res.status(400).json({ error: 'Please fill Full Name, valid Mobile Number, Business Email, and Business Name.' });
+      return res.status(400).json({ error: 'Please fill Business Name, Full Name, valid Mobile Number, and Business Email.' });
+    }
+    if (cleanPassword.length < 6) {
+      return res.status(400).json({ error: 'Please create a password of at least 6 characters.' });
     }
 
-    const sysWa = await getSystemWaConfig(false);
-    let mobileVerified = 0;
-
+    // Strict OTP verification token check — NEVER allow bypassing WhatsApp OTP
+    let mobileVerified = false;
     if (verify_token) {
       try {
         const decoded = jwt.verify(String(verify_token), jwtSecret());
         if (decoded?.purpose === 'onboarding_otp' && decoded?.phone === cleanPhone) {
-          mobileVerified = 1;
+          mobileVerified = true;
         }
       } catch {
         // invalid or expired token
       }
     }
-
-    if (sysWa.enabled && !mobileVerified) {
+    if (!mobileVerified) {
       return res.status(400).json({
-        error: 'Please verify your WhatsApp mobile number with OTP before submitting.',
+        error: 'Your WhatsApp OTP verification is missing or expired. Please verify your mobile number again.',
+      });
+    }
+
+    const [[dupUser]] = await conn.query('SELECT id FROM users WHERE email=? LIMIT 1', [cleanEmail]);
+    if (dupUser) {
+      return res.status(409).json({
+        error: 'An account with this email already exists. Please use Client Login to sign in.',
       });
     }
 
     const displayMobile = `+${cleanPhone}`;
-    const [r] = await pool.query(
-      `INSERT INTO onboarding_leads
-        (full_name, mobile, mobile_verified, email, business_name, industry, gstin, pan_number, business_address, website, monthly_volume, message)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    const slug = await uniqueSlug(conn, cleanBiz);
+    const passwordHash = await bcrypt.hash(cleanPassword, 10);
+    const noteSummary = [cleanInd, cleanVol, cleanMsg].filter(Boolean).join(' · ').slice(0, 250) || 'Self-onboarded via WhatsApp OTP';
+
+    await conn.beginTransaction();
+
+    // 1. Create active Client Workspace with pre-filled Company Profile & KYC
+    const [tr] = await conn.query(
+      `INSERT INTO tenants (
+        name, slug, status,
+        contact_full_name, contact_mobile, contact_email,
+        business_name, gstin, pan_number, business_address, website,
+        max_numbers, max_agents, max_contacts, notes
+      ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, 1, 3, 10000, ?)`,
       [
-        cleanName,
-        displayMobile,
-        mobileVerified,
-        cleanEmail,
-        cleanBiz,
-        String(industry || '').trim().slice(0, 80) || null,
-        cleanGst,
-        cleanPan,
-        cleanAddr,
-        String(website || '').trim().slice(0, 255) || null,
-        String(monthly_volume || '').trim().slice(0, 60) || null,
-        String(message || '').trim().slice(0, 1500) || null,
+        cleanBiz, slug,
+        cleanName, displayMobile, cleanEmail,
+        cleanBiz, cleanGst, cleanPan, cleanAddr, cleanSite,
+        noteSummary,
+      ]
+    );
+    const tenantId = tr.insertId;
+
+    // 2. Create Workspace Admin User
+    const [ur] = await conn.query(
+      `INSERT INTO users (tenant_id, name, email, password_hash, role) VALUES (?, ?, ?, ?, 'admin')`,
+      [tenantId, cleanName, cleanEmail, passwordHash]
+    );
+    const userId = ur.insertId;
+
+    // 3. Log in onboarding_leads as already 'onboarded' for Super Admin visibility
+    const [lr] = await conn.query(
+      `INSERT INTO onboarding_leads
+        (full_name, mobile, mobile_verified, email, business_name, industry, gstin, pan_number, business_address, website, monthly_volume, message, status)
+       VALUES (?,?,1,?,?,?,?,?,?,?,?,?,'onboarded')`,
+      [
+        cleanName, displayMobile, cleanEmail, cleanBiz,
+        cleanInd, cleanGst, cleanPan, cleanAddr, cleanSite, cleanVol, cleanMsg,
       ]
     );
 
-    const ref = `REQ-${String(r.insertId).padStart(4, '0')}`;
+    await conn.commit();
 
+    const ref = `REQ-${String(lr.insertId).padStart(4, '0')}`;
+    const sysWa = await getSystemWaConfig(false);
+
+    // 4. Send Super Admin's configured WhatsApp Success Message
     let whatsappSent = false;
     let whatsappError = null;
     try {
@@ -278,27 +347,50 @@ router.post('/leads', async (req, res, next) => {
       whatsappError = waErr.message;
     }
 
+    // 5. Notify Super Admin live
     const io = req.app.get('io');
     if (io) {
       io.to('super_admin').emit('lead:new', {
-        id: r.insertId,
+        id: lr.insertId,
+        tenant_id: tenantId,
         full_name: cleanName,
         business_name: cleanBiz,
-        mobile_verified: !!mobileVerified,
+        mobile_verified: true,
+        auto_onboarded: true,
       });
     }
 
+    // 6. Hydrate full auth session payload for instant auto-login
+    let tenant = await getTenantWithPlan(tenantId);
+    const w = await getTenantRates(tenantId);
+    tenant = { ...tenant, wallet_balance: w.wallet_balance, gstin: w.gstin, rates: w.rates };
+
+    const authUser = {
+      id: userId,
+      name: cleanName,
+      email: cleanEmail,
+      role: 'admin',
+      tenant_id: tenantId,
+    };
+
     res.json({
       ok: true,
-      id: r.insertId,
+      token: sign(authUser),
+      user: { ...authUser, tenant },
+      tenant_id: tenantId,
       ref,
-      mobile_verified: !!mobileVerified,
+      mobile_verified: true,
       whatsapp_sent: whatsappSent,
       whatsapp_error: whatsappError,
       screen_success_title: sysWa.screen_success_title,
       screen_success_msg: sysWa.screen_success_msg,
     });
-  } catch (e) { next(e); }
+  } catch (e) {
+    try { await conn.rollback(); } catch { /* ignore */ }
+    next(e);
+  } finally {
+    conn.release();
+  }
 });
 
 module.exports = router;

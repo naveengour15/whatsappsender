@@ -2763,6 +2763,9 @@ select.assign { padding: 6px 10px; font-size: 12.5px; max-width: 145px; border-r
   gap: 10px;
   margin-bottom: 22px;
 }
+.ob-stepper.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 .ob-step {
   background: #fff;
   border: 1px solid var(--line);

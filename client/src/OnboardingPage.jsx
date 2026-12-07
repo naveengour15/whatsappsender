@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { setToken } from './api.js';
 import { Icon } from './ui.jsx';
 
 const INDUSTRIES = [
@@ -23,24 +24,25 @@ const VOLUMES = [
 ];
 
 const STEP_LABELS = [
-  { num: 1, title: 'WhatsApp Verify', sub: 'OTP verification' },
+  { num: 1, title: 'Verify WhatsApp', sub: '6-digit OTP' },
   { num: 2, title: 'Business Details', sub: 'Company & KYC' },
-  { num: 3, title: 'Personal Details', sub: 'Contact & notes' },
-  { num: 4, title: 'Confirmed', sub: 'All set!' },
+  { num: 3, title: 'Account & Login', sub: 'Create & enter' },
 ];
 
-export default function OnboardingPage({ onBackHome, onGoLogin }) {
+export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
   const [cfg, setCfg] = useState({
     company_name: 'FSR WhatsApp Cloud',
     whatsapp_otp_enabled: false,
-    screen_success_title: 'Onboarding Request Submitted!',
-    screen_success_msg: 'Our team has received your business details and will reach out shortly on WhatsApp to activate your panel.',
+    system_wa_configured: false,
+    display_phone: '',
+    screen_success_title: 'Onboarding Complete!',
+    screen_success_msg: 'Your WhatsApp Business workspace is active and ready to use.',
   });
   const [loadingCfg, setLoadingCfg] = useState(true);
 
   const [step, setStep] = useState(1);
 
-  // Step 1: Mobile & OTP
+  // Step 1: Mobile & Strict OTP Verification
   const [countryCode, setCountryCode] = useState('91');
   const [mobile, setMobile] = useState('');
   const [otpSent, setOtpSent] = useState(false);
@@ -60,13 +62,13 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
   const [website, setWebsite] = useState('');
   const [monthlyVolume, setMonthlyVolume] = useState('');
 
-  // Step 3: Personal Details
+  // Step 3: Personal Details & Account Password
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPass, setShowPass] = useState(false);
   const [notes, setNotes] = useState('');
-
-  // Step 4: Submission result
-  const [result, setResult] = useState(null);
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -105,13 +107,6 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
       return;
     }
 
-    // If Super Admin has not enabled System WhatsApp OTP yet, allow continuing cleanly
-    if (!cfg.whatsapp_otp_enabled) {
-      setVerifiedPhone(digits);
-      setStep(2);
-      return;
-    }
-
     setBusy(true);
     try {
       const r = await fetch('/api/public/onboarding/send-otp', {
@@ -122,7 +117,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         if (d.cooldown) setCooldown(Number(d.cooldown));
-        throw new Error(d.error || 'Could not send OTP.');
+        throw new Error(d.error || 'Could not send OTP on WhatsApp.');
       }
       setOtpPhone(d.phone || digits);
       setOtpSent(true);
@@ -166,6 +161,11 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
   function handleNextBusiness(e) {
     e.preventDefault();
     setErr('');
+    if (!verifyToken) {
+      setStep(1);
+      setErr('Please verify your WhatsApp mobile number with OTP first.');
+      return;
+    }
     if (!businessName.trim()) {
       setErr('Please enter your Company / Business Name.');
       return;
@@ -173,22 +173,36 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
     setStep(3);
   }
 
-  async function handleFinalSubmit(e) {
+  async function handleCompleteOnboarding(e) {
     e.preventDefault();
     setErr('');
+    if (!verifyToken) {
+      setStep(1);
+      setErr('Please verify your WhatsApp mobile number with OTP first.');
+      return;
+    }
     if (!fullName.trim() || !email.trim().includes('@')) {
       setErr('Please enter your Full Name and a valid Business Email.');
       return;
     }
+    if (password.length < 6) {
+      setErr('Password must be at least 6 characters.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErr('Passwords do not match.');
+      return;
+    }
+
     setBusy(true);
     try {
-      const r = await fetch('/api/public/leads', {
+      const r = await fetch('/api/public/onboarding/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           country_code: countryCode,
           mobile: verifiedPhone || mobile,
-          verify_token: verifyToken || undefined,
+          verify_token: verifyToken,
           business_name: businessName.trim(),
           industry,
           gstin: gstin.trim().toUpperCase(),
@@ -198,42 +212,34 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
           monthly_volume: monthlyVolume,
           full_name: fullName.trim(),
           email: email.trim().toLowerCase(),
+          password,
           message: notes.trim(),
         }),
       });
       const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || 'Could not submit onboarding request.');
-      setResult(d);
-      setStep(4);
+      if (!r.ok) throw new Error(d.error || 'Could not complete onboarding.');
+
+      // Persist welcome confirmation banner for the newly logged-in dashboard
+      try {
+        sessionStorage.setItem(
+          'fsr_welcome_banner',
+          JSON.stringify({
+            title: d.screen_success_title || cfg.screen_success_title || 'Welcome to Your Workspace!',
+            msg: d.screen_success_msg || cfg.screen_success_msg || '',
+            ref: d.ref || '',
+            whatsapp_sent: !!d.whatsapp_sent,
+            phone: formattedPhone,
+          })
+        );
+      } catch { /* ignore */ }
+
+      // Instant auto-login straight into the client's brand-new Dashboard!
+      setToken(d.token);
+      if (onDone) onDone(d.user);
     } catch (e2) {
       setErr(e2.message);
     }
     setBusy(false);
-  }
-
-  function resetAll() {
-    setStep(1);
-    setMobile('');
-    setOtpSent(false);
-    setOtpPhone('');
-    setOtpCode('');
-    setCooldown(0);
-    setVerifyToken('');
-    setVerifiedPhone('');
-    setVerifiedNoticeSent(false);
-    setBusinessName('');
-    setIndustry('');
-    setGstin('');
-    setPanNumber('');
-    setBusinessAddress('');
-    setWebsite('');
-    setMonthlyVolume('');
-    setFullName('');
-    setEmail('');
-    setNotes('');
-    setResult(null);
-    setErr('');
-    setInfo('');
   }
 
   const formattedPhone = verifiedPhone ? `+${verifiedPhone}` : (otpPhone ? `+${otpPhone}` : '');
@@ -247,7 +253,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
             <span className="lp-brand-orb">{cfg.company_name.slice(0, 2).toUpperCase()}</span>
             <span>
               <strong>{cfg.company_name}</strong>
-              <small>Client Onboarding &amp; Demo Request</small>
+              <small>Instant Client Onboarding</small>
             </span>
           </button>
 
@@ -268,17 +274,17 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
             <span className="lp-eyebrow">
               <Icon name="spark" size={14} /> OFFICIAL WHATSAPP API ONBOARDING
             </span>
-            <h1>Request Your Dedicated Business Panel</h1>
+            <h1>Create Your Dedicated Business Panel</h1>
             <p>
-              Complete these quick steps — verify your WhatsApp number, share your business &amp; personal details, and receive instant confirmation on WhatsApp.
+              Verify your WhatsApp number via OTP, enter your business &amp; account details, and get instant access to your workspace.
             </p>
           </div>
 
-          {/* 4-Step Visual Stepper */}
-          <div className="ob-stepper" role="list" aria-label="Onboarding steps">
+          {/* 3-Step Visual Stepper */}
+          <div className="ob-stepper three" role="list" aria-label="Onboarding steps">
             {STEP_LABELS.map((s) => {
-              const done = step > s.num || (step === 4 && s.num === 4);
-              const active = step === s.num && step !== 4;
+              const done = step > s.num;
+              const active = step === s.num;
               return (
                 <div
                   key={s.num}
@@ -308,11 +314,17 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
                 <div className="ob-card-head">
                   <h2>Step 1: Verify Your WhatsApp Mobile Number</h2>
                   <p className="muted">
-                    {cfg.whatsapp_otp_enabled
-                      ? 'We will send a 6-digit verification OTP directly to your WhatsApp number.'
-                      : 'Enter your active WhatsApp business mobile number to begin your onboarding request.'}
+                    Enter your active WhatsApp number. We will send a 6-digit verification OTP directly on WhatsApp.
                   </p>
                 </div>
+
+                {!cfg.whatsapp_otp_enabled && (
+                  <div className="error" style={{ marginBottom: 14 }}>
+                    {cfg.system_wa_configured
+                      ? 'WhatsApp OTP verification is currently paused by the administrator. Please enable it in Super Admin -> System WhatsApp.'
+                      : 'System WhatsApp is not configured yet. Please set Phone Number ID & Access Token in Super Admin -> System WhatsApp to enable OTP verification.'}
+                  </div>
+                )}
 
                 {!otpSent ? (
                   <form onSubmit={handleSendOtp} className="ob-form">
@@ -339,25 +351,23 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
                       </label>
                     </div>
 
-                    {cfg.whatsapp_otp_enabled && (
-                      <div className="ob-hint">
-                        <Icon name="shield" size={15} />
-                        <span>
-                          You&apos;ll receive an official WhatsApp OTP message from <strong>{cfg.company_name}</strong>
-                          {cfg.display_phone ? ` (${cfg.display_phone})` : ''}.
-                        </span>
-                      </div>
-                    )}
+                    <div className="ob-hint">
+                      <Icon name="shield" size={15} />
+                      <span>
+                        You&apos;ll receive an official 6-digit OTP on WhatsApp from <strong>{cfg.company_name}</strong>
+                        {cfg.display_phone ? ` (${cfg.display_phone})` : ''}.
+                      </span>
+                    </div>
 
                     {err && <div className="error">{err}</div>}
 
-                    <button type="submit" className="btn primary ob-primary-btn" disabled={busy}>
+                    <button
+                      type="submit"
+                      className="btn primary ob-primary-btn"
+                      disabled={busy || !cfg.whatsapp_otp_enabled}
+                    >
                       <Icon name="send" size={16} />
-                      {busy
-                        ? 'Sending OTP on WhatsApp…'
-                        : cfg.whatsapp_otp_enabled
-                          ? 'Send OTP on WhatsApp'
-                          : 'Continue to Business Details →'}
+                      {busy ? 'Sending OTP on WhatsApp…' : 'Send OTP on WhatsApp'}
                     </button>
                   </form>
                 ) : (
@@ -396,7 +406,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
 
                     <button type="submit" className="btn primary ob-primary-btn" disabled={busy || otpCode.length !== 6}>
                       <Icon name="check" size={16} />
-                      {busy ? 'Verifying OTP…' : 'Verify & Continue →'}
+                      {busy ? 'Verifying OTP…' : 'Verify OTP & Continue →'}
                     </button>
 
                     <div className="ob-resend-row">
@@ -417,14 +427,13 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
               <form onSubmit={handleNextBusiness} className="ob-form">
                 <div className="ob-verified-bar">
                   <span className="ob-verified-pill">
-                    <Icon name="check" size={14} />
-                    {verifyToken ? `WhatsApp Verified: ${formattedPhone}` : `WhatsApp Number: ${formattedPhone}`}
+                    <Icon name="check" size={14} /> WhatsApp Verified: {formattedPhone}
                   </span>
                   {verifiedNoticeSent && <small className="muted">Verified alert sent on WhatsApp</small>}
                   <button
                     type="button"
                     className="btn-link"
-                    onClick={() => { setStep(1); setOtpSent(false); setErr(''); }}
+                    onClick={() => { setStep(1); setOtpSent(false); setVerifyToken(''); setErr(''); }}
                   >
                     Change
                   </button>
@@ -432,7 +441,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
 
                 <div className="ob-card-head">
                   <h2>Step 2: Business Details</h2>
-                  <p className="muted">Tell us about your company so we can configure your dedicated WhatsApp Business workspace.</p>
+                  <p className="muted">Tell us about your company — this will automatically set up your workspace &amp; Company Profile.</p>
                 </div>
 
                 <div className="form-grid">
@@ -502,15 +511,15 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
                     ← Back
                   </button>
                   <button type="submit" className="btn primary">
-                    Next: Personal Details →
+                    Next: Personal &amp; Login Details →
                   </button>
                 </div>
               </form>
-            ) : step === 3 ? (
-              <form onSubmit={handleFinalSubmit} className="ob-form">
+            ) : (
+              <form onSubmit={handleCompleteOnboarding} className="ob-form">
                 <div className="ob-card-head">
-                  <h2>Step 3: Personal &amp; Contact Details</h2>
-                  <p className="muted">Who should our onboarding team contact to activate your WhatsApp panel?</p>
+                  <h2>Step 3: Personal Details &amp; Account Login</h2>
+                  <p className="muted">Set your admin login credentials — you will be signed in to your workspace immediately after submitting.</p>
                 </div>
 
                 <div className="form-grid">
@@ -525,7 +534,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
                     />
                   </label>
                   <label>
-                    Business Email *
+                    Business Email (Login ID) *
                     <input
                       type="email"
                       value={email}
@@ -534,29 +543,57 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
                       required
                     />
                   </label>
+                  <label>
+                    Create Password (6+ chars) *
+                    <div className="row-gap">
+                      <input
+                        style={{ flex: 1 }}
+                        type={showPass ? 'text' : 'password'}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Minimum 6 characters"
+                        minLength={6}
+                        required
+                      />
+                      <button type="button" className="btn small" onClick={() => setShowPass((s) => !s)}>
+                        {showPass ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </label>
+                  <label>
+                    Confirm Password *
+                    <input
+                      type={showPass ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      minLength={6}
+                      required
+                    />
+                  </label>
                   <label className="wide">
                     Verified WhatsApp Number
                     <div className="ob-locked-phone">
                       <span>{formattedPhone}</span>
-                      {verifyToken && <span className="pill ok">Verified ✓</span>}
+                      <span className="pill ok">Verified ✓</span>
                     </div>
                   </label>
                   <label className="wide">
-                    Additional Requirements / Notes (optional)
+                    Additional Notes (optional)
                     <textarea
-                      rows={3}
+                      rows={2}
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
-                      placeholder="e.g. Need bulk promotional campaigns, OTP alerts, and 4 team agents…"
+                      placeholder="e.g. Need bulk promotional campaigns, OTP alerts, and team agents…"
                     />
                   </label>
                 </div>
 
                 {/* Quick Review Summary */}
                 <div className="ob-summary">
-                  <strong>Summary</strong>
+                  <strong>Workspace Summary</strong>
                   <div className="ob-summary-grid">
-                    <span><small>Business:</small> {businessName}</span>
+                    <span><small>Workspace:</small> {businessName}</span>
                     {industry && <span><small>Industry:</small> {industry}</span>}
                     {gstin && <span><small>GSTIN:</small> {gstin}</span>}
                     {panNumber && <span><small>PAN:</small> {panNumber}</span>}
@@ -571,42 +608,10 @@ export default function OnboardingPage({ onBackHome, onGoLogin }) {
                   </button>
                   <button type="submit" className="btn primary" disabled={busy}>
                     <Icon name="check" size={16} />
-                    {busy ? 'Submitting Request…' : 'Submit Onboarding Request'}
+                    {busy ? 'Creating Workspace & Signing In…' : 'Complete Onboarding & Login →'}
                   </button>
                 </div>
               </form>
-            ) : (
-              <div className="ob-done">
-                <div className="lp-success-ic"><Icon name="check" size={30} /></div>
-                <h2>{result?.screen_success_title || cfg.screen_success_title}</h2>
-                <p className="ob-done-msg">{result?.screen_success_msg || cfg.screen_success_msg}</p>
-
-                <div className="ob-ref-box">
-                  <span>Request Reference</span>
-                  <strong>{result?.ref || 'SUBMITTED'}</strong>
-                </div>
-
-                <div className="ob-done-badges">
-                  {result?.mobile_verified && (
-                    <span className="pill ok">WhatsApp Verified ({formattedPhone})</span>
-                  )}
-                  {result?.whatsapp_sent && (
-                    <span className="pill ok">Confirmation Sent on WhatsApp ✓</span>
-                  )}
-                </div>
-
-                <div className="row-gap" style={{ justifyContent: 'center', marginTop: 22, flexWrap: 'wrap' }}>
-                  <button type="button" className="btn primary" onClick={onBackHome}>
-                    Back to Home
-                  </button>
-                  <button type="button" className="btn" onClick={onGoLogin}>
-                    Client Login
-                  </button>
-                  <button type="button" className="btn-link" onClick={resetAll}>
-                    Submit Another Request
-                  </button>
-                </div>
-              </div>
             )}
           </div>
         </div>

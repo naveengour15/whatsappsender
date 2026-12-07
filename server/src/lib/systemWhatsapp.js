@@ -26,7 +26,7 @@ async function getSystemWaConfig(includeSecret = false) {
   const waba_id = String(map.sys_wa_waba_id || '').trim();
   const display_phone = String(map.sys_wa_display_phone || '').trim();
   const verified_name = String(map.sys_wa_verified_name || '').trim();
-  const toggleOn = map.sys_wa_enabled === undefined ? false : map.sys_wa_enabled === '1' || map.sys_wa_enabled === 'true';
+  const toggleOn = map.sys_wa_enabled === undefined ? true : map.sys_wa_enabled === '1' || map.sys_wa_enabled === 'true';
   const configured = !!(phone_number_id && token);
 
   let successVars = ['name', 'business', 'ref'];
