@@ -26,6 +26,66 @@ const jwtSecret = () => process.env.JWT_SECRET || 'dev-secret';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+const STEP_RANK = { otp_sent: 1, otp_verified: 2, business_filled: 3, payment_pending: 4, completed: 5 };
+
+async function upsertOnboardingLead(mobileDisplay, patch = {}, leadId = null, conn = pool) {
+  let row = null;
+  if (leadId) {
+    const [[byId]] = await conn.query('SELECT id, current_step FROM onboarding_leads WHERE id=? LIMIT 1', [Number(leadId)]);
+    if (byId) row = byId;
+  }
+  if (!row) {
+    const [[byMob]] = await conn.query(
+      "SELECT id, current_step FROM onboarding_leads WHERE mobile=? AND current_step != 'completed' ORDER BY id DESC LIMIT 1",
+      [mobileDisplay]
+    );
+    if (byMob) row = byMob;
+  }
+
+  const nextStep = patch.current_step;
+  if (row) {
+    const sets = [];
+    const vals = [];
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      if (k === 'current_step') {
+        const curRank = STEP_RANK[row.current_step] || 0;
+        const nextRank = STEP_RANK[v] || 0;
+        if (nextRank < curRank) continue; // never regress step backwards
+      }
+      sets.push(`${k}=?`);
+      vals.push(v);
+    }
+    if (sets.length) {
+      await conn.query(`UPDATE onboarding_leads SET ${sets.join(', ')} WHERE id=?`, [...vals, row.id]);
+    }
+    return row.id;
+  }
+
+  const [ins] = await conn.query(
+    `INSERT INTO onboarding_leads
+      (tenant_id, full_name, mobile, mobile_verified, email, business_name, industry, gstin, pan_number, business_address, website, monthly_volume, message, current_step, status)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [
+      patch.tenant_id || null,
+      patch.full_name || '',
+      mobileDisplay,
+      patch.mobile_verified ? 1 : 0,
+      patch.email || '',
+      patch.business_name || '',
+      patch.industry || null,
+      patch.gstin || null,
+      patch.pan_number || null,
+      patch.business_address || null,
+      patch.website || null,
+      patch.monthly_volume || null,
+      patch.message || null,
+      nextStep || 'otp_sent',
+      patch.status || 'new',
+    ]
+  );
+  return ins.insertId;
+}
 
 function validateMobileNumber(cleanPhone, countryCode = '91') {
   const cc = String(countryCode || '91').replace(/\D+/g, '');
@@ -190,9 +250,20 @@ router.post('/onboarding/send-otp', async (req, res) => {
       });
     }
 
+    // Track Step 1a: OTP Sent immediately in onboarding_leads
+    const leadId = await upsertOnboardingLead(`+${cleanPhone}`, {
+      current_step: 'otp_sent',
+      mobile_verified: 0,
+    }).catch(() => null);
+    const io = req.app.get('io');
+    if (io && leadId) {
+      io.to('super_admin').emit('lead:new', { id: leadId, mobile: `+${cleanPhone}`, current_step: 'otp_sent' });
+    }
+
     res.json({
       ok: true,
       phone: cleanPhone,
+      lead_id: leadId,
       expires_in: 600,
       cooldown: 30,
     });
@@ -245,10 +316,16 @@ router.post('/onboarding/verify-otp', async (req, res) => {
 
     await pool.query('UPDATE onboarding_otps SET verified_at=NOW() WHERE id=?', [row.id]);
 
+    // Track Step 1b: OTP Verified -> visitor is now on Step 2 (Business Details)
+    const leadId = await upsertOnboardingLead(`+${cleanPhone}`, {
+      current_step: 'otp_verified',
+      mobile_verified: 1,
+    }, req.body?.lead_id || null).catch(() => null);
+
     const verifyToken = jwt.sign(
-      { purpose: 'onboarding_otp', phone: cleanPhone },
+      { purpose: 'onboarding_otp', phone: cleanPhone, lead_id: leadId },
       jwtSecret(),
-      { expiresIn: '30m' }
+      { expiresIn: '60m' }
     );
 
     let verifiedMsgSent = false;
@@ -259,14 +336,69 @@ router.post('/onboarding/verify-otp', async (req, res) => {
       // Never block OTP verification if optional WhatsApp verified message fails
     }
 
+    const io = req.app.get('io');
+    if (io && leadId) {
+      io.to('super_admin').emit('lead:new', { id: leadId, mobile: `+${cleanPhone}`, current_step: 'otp_verified' });
+    }
+
     res.json({
       ok: true,
       phone: cleanPhone,
+      lead_id: leadId,
       verify_token: verifyToken,
       verified_msg_sent: verifiedMsgSent,
     });
   } catch (e) {
     res.status(500).json({ error: e.message || 'Verification failed.' });
+  }
+});
+
+// Step 2 -> Auto-save Business & KYC details as soon as user clicks Next
+router.post('/onboarding/save-business', async (req, res) => {
+  try {
+    const {
+      verify_token, business_name, industry, gstin, pan_number,
+      business_address, website, monthly_volume,
+    } = req.body || {};
+
+    let decoded = null;
+    if (verify_token) {
+      try {
+        const d = jwt.verify(String(verify_token), jwtSecret());
+        if (d?.purpose === 'onboarding_otp' && d?.phone) decoded = d;
+      } catch { /* invalid */ }
+    }
+    if (!decoded) {
+      return res.status(401).json({ error: 'OTP verification session expired. Please verify your WhatsApp number again.' });
+    }
+
+    const cleanBiz = String(business_name || '').trim().slice(0, 160);
+    const cleanGst = String(gstin || '').trim().toUpperCase().slice(0, 30);
+    const cleanPan = String(pan_number || '').trim().toUpperCase().slice(0, 20) || null;
+    if (!cleanBiz) return res.status(400).json({ error: 'Company / Business Name is required.' });
+    if (!GSTIN_RE.test(cleanGst)) return res.status(400).json({ error: 'Valid 15-character GST Number is required.' });
+    if (cleanPan && !PAN_RE.test(cleanPan)) return res.status(400).json({ error: 'Invalid PAN Number format.' });
+
+    const leadId = await upsertOnboardingLead(`+${decoded.phone}`, {
+      mobile_verified: 1,
+      business_name: cleanBiz,
+      industry: String(industry || '').trim().slice(0, 80) || null,
+      gstin: cleanGst,
+      pan_number: cleanPan,
+      business_address: String(business_address || '').trim().slice(0, 500) || null,
+      website: String(website || '').trim().slice(0, 255) || null,
+      monthly_volume: String(monthly_volume || '').trim().slice(0, 60) || null,
+      current_step: 'business_filled',
+    }, decoded.lead_id || null);
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to('super_admin').emit('lead:new', { id: leadId, business_name: cleanBiz, current_step: 'business_filled' });
+    }
+
+    res.json({ ok: true, lead_id: leadId });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Could not save business details.' });
   }
 });
 
@@ -320,11 +452,13 @@ router.post('/onboarding/complete', async (req, res, next) => {
 
     // Strict OTP verification token check — NEVER allow bypassing WhatsApp OTP
     let mobileVerified = false;
+    let existingLeadId = null;
     if (verify_token) {
       try {
         const decoded = jwt.verify(String(verify_token), jwtSecret());
         if (decoded?.purpose === 'onboarding_otp' && decoded?.phone === cleanPhone) {
           mobileVerified = true;
+          existingLeadId = decoded.lead_id || null;
         }
       } catch {
         // invalid or expired token
@@ -387,17 +521,28 @@ router.post('/onboarding/complete', async (req, res, next) => {
     );
     const userId = ur.insertId;
 
-    // 3. Log in onboarding_leads for Super Admin visibility
-    const [lr] = await conn.query(
-      `INSERT INTO onboarding_leads
-        (full_name, mobile, mobile_verified, email, business_name, industry, gstin, pan_number, business_address, website, monthly_volume, message, status)
-       VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?)`,
-      [
-        cleanName, displayMobile, cleanEmail, cleanBiz,
-        cleanInd, cleanGst, cleanPan, cleanAddr, cleanSite, cleanVol, cleanMsg, leadStatus,
-      ]
+    // 3. Upsert same onboarding_leads row (no duplicate!) with Step 4 Payment Pending or Completed
+    const leadId = await upsertOnboardingLead(
+      displayMobile,
+      {
+        tenant_id: tenantId,
+        full_name: cleanName,
+        mobile_verified: 1,
+        email: cleanEmail,
+        business_name: cleanBiz,
+        industry: cleanInd,
+        gstin: cleanGst,
+        pan_number: cleanPan,
+        business_address: cleanAddr,
+        website: cleanSite,
+        monthly_volume: cleanVol,
+        message: cleanMsg,
+        current_step: paymentRequired ? 'payment_pending' : 'completed',
+        status: leadStatus,
+      },
+      existingLeadId,
+      conn
     );
-    const leadId = lr.insertId;
 
     await conn.commit();
 

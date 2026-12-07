@@ -59,8 +59,9 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
   const [overview, setOverview] = useState(null);
   const [tenants, setTenants] = useState([]);
   const [billing, setBilling] = useState(null);
-  const [leadsData, setLeadsData] = useState({ counts: { total: 0, new: 0, contacted: 0, onboarded: 0 }, leads: [] });
+  const [leadsData, setLeadsData] = useState({ counts: { total: 0, new: 0, contacted: 0, onboarded: 0, in_progress: 0, otp_sent: 0, otp_verified: 0, business_filled: 0, payment_pending: 0, completed: 0 }, leads: [] });
   const [leadFilter, setLeadFilter] = useState('');
+  const [leadStepFilter, setLeadStepFilter] = useState('');
   const [sysSettings, setSysSettings] = useState(null);
   const [q, setQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -87,9 +88,12 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
   const loadBilling = useCallback(() => api('/super/payments').then(setBilling).catch(() => {}), []);
   const loadSettings = useCallback(() => api('/super/settings').then(setSysSettings).catch(() => {}), []);
   const loadLeads = useCallback(() => {
-    const qs = leadFilter ? `?status=${leadFilter}` : '';
+    const p = new URLSearchParams();
+    if (leadFilter) p.set('status', leadFilter);
+    if (leadStepFilter) p.set('step', leadStepFilter);
+    const qs = p.toString() ? `?${p.toString()}` : '';
     return api(`/super/leads${qs}`).then(setLeadsData).catch(() => {});
-  }, [leadFilter]);
+  }, [leadFilter, leadStepFilter]);
   const loadTenants = useCallback(() => {
     const p = new URLSearchParams();
     if (q) p.set('q', q);
@@ -434,7 +438,10 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
                 leadsData={leadsData}
                 leadFilter={leadFilter}
                 setLeadFilter={setLeadFilter}
+                leadStepFilter={leadStepFilter}
+                setLeadStepFilter={setLeadStepFilter}
                 onRefresh={loadLeads}
+                onOpenClient={(tid) => openClientHub(tid, 'profile')}
                 onUpdateStatus={async (id, status) => {
                   try {
                     await api(`/super/leads/${id}`, { method: 'PATCH', body: { status } });
@@ -442,7 +449,7 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
                   } catch (e) { setNotice({ ok: false, text: e.message }); }
                 }}
                 onDelete={async (lead) => {
-                  if (!window.confirm(`Delete onboarding request from "${lead.business_name}"?`)) return;
+                  if (!window.confirm(`Delete onboarding record "${lead.business_name || lead.mobile}"?`)) return;
                   try {
                     await api(`/super/leads/${lead.id}`, { method: 'DELETE' });
                     loadLeads();
@@ -451,9 +458,9 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
                 onOnboardLead={(lead) => {
                   setOnboardPreset({
                     lead_id: lead.id,
-                    company_name: lead.business_name,
-                    owner_name: lead.full_name,
-                    owner_email: lead.email,
+                    company_name: lead.business_name || '',
+                    owner_name: lead.full_name || '',
+                    owner_email: lead.email || '',
                     notes: `Mobile: ${lead.mobile}${lead.mobile_verified ? ' (Verified)' : ''}${lead.gstin ? ` · GST: ${lead.gstin}` : ''}${lead.pan_number ? ` · PAN: ${lead.pan_number}` : ''}${lead.industry ? ` · ${lead.industry}` : ''}${lead.monthly_volume ? ` · ${lead.monthly_volume}` : ''}`,
                   });
                   setShowOnboard(true);
@@ -966,70 +973,160 @@ function EditTenantModal({ tenant, globalRates, metaRates, onClose, onSaved }) {
   );
 }
 
-function LeadsTab({ leadsData, leadFilter, setLeadFilter, onRefresh, onUpdateStatus, onDelete, onOnboardLead }) {
+const STEP_META = {
+  otp_sent: { num: 1, pill: 'warn', label: 'Step 1 · OTP Sent', sub: 'Waiting for OTP verify' },
+  otp_verified: { num: 2, pill: 'warn', label: 'Step 2 · Business Pending', sub: 'OTP verified · filling company' },
+  business_filled: { num: 3, pill: 'warn', label: 'Step 3 · Account Pending', sub: 'Business saved · creating login' },
+  payment_pending: { num: 4, pill: 'bad', label: 'Step 4 · Payment Pending', sub: 'Registered Inactive · unpaid' },
+  completed: { num: 5, pill: 'ok', label: 'Completed & Active ✓', sub: 'Onboarding finished' },
+};
+
+function fmtTimeAgo(d) {
+  if (!d) return '—';
+  const sec = Math.max(0, Math.floor((Date.now() - new Date(d).getTime()) / 1000));
+  if (sec < 60) return 'Just now';
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return fmtDate(d);
+}
+
+function LeadsTab({
+  leadsData, leadFilter, setLeadFilter, leadStepFilter, setLeadStepFilter,
+  onRefresh, onOpenClient, onUpdateStatus, onDelete, onOnboardLead,
+}) {
   const { counts = {}, leads = [] } = leadsData || {};
   return (
     <>
       <div className="page-head">
         <div>
-          <h2>Onboarding Requests (Landing Page Leads)</h2>
-          <p className="muted">All businesses requesting demo &amp; WhatsApp API onboarding from your public landing page.</p>
+          <h2>Onboarding Progress &amp; Requests</h2>
+          <p className="muted">Track every user live across all 4 onboarding steps — see who is in-process, where they stopped, and who completed activation.</p>
         </div>
         <button type="button" className="btn" onClick={onRefresh}><Icon name="refresh" size={15} /> Refresh</button>
       </div>
 
       <div className="kpi-grid">
         <div className="kpi-card">
-          <div><span className="kpi-label">New Requests</span><strong className="kpi-val">{counts.new || 0}</strong><small className="kpi-sub">Awaiting callback</small></div>
+          <div>
+            <span className="kpi-label">In Process / Pending</span>
+            <strong className="kpi-val">{counts.in_progress || 0}</strong>
+            <small className="kpi-sub">
+              {(counts.otp_sent || 0) + (counts.otp_verified || 0)} OTP/Biz · {counts.business_filled || 0} Acct · {counts.payment_pending || 0} Pay
+            </small>
+          </div>
           <span className="kpi-badge-ic warn"><Icon name="bell" size={19} /></span>
         </div>
         <div className="kpi-card">
-          <div><span className="kpi-label">Contacted</span><strong className="kpi-val">{counts.contacted || 0}</strong><small className="kpi-sub">In discussion / KYC</small></div>
-          <span className="kpi-badge-ic"><Icon name="chat" size={19} /></span>
+          <div>
+            <span className="kpi-label">Payment Pending (Step 4)</span>
+            <strong className="kpi-val bad-text">{counts.payment_pending || 0}</strong>
+            <small className="kpi-sub">Registered Inactive · hot follow-up</small>
+          </div>
+          <span className="kpi-badge-ic"><Icon name="wallet" size={19} /></span>
         </div>
         <div className="kpi-card">
-          <div><span className="kpi-label">Onboarded</span><strong className="kpi-val ok-txt">{counts.onboarded || 0}</strong><small className="kpi-sub ok-txt">Converted to clients</small></div>
+          <div>
+            <span className="kpi-label">Completed &amp; Active</span>
+            <strong className="kpi-val ok-txt">{counts.completed || 0}</strong>
+            <small className="kpi-sub ok-txt">Fully onboarded clients</small>
+          </div>
           <span className="kpi-badge-ic"><Icon name="check" size={19} /></span>
         </div>
         <div className="kpi-card">
-          <div><span className="kpi-label">Total Inquiries</span><strong className="kpi-val">{counts.total || 0}</strong><small className="kpi-sub">From landing page</small></div>
+          <div>
+            <span className="kpi-label">Total Started</span>
+            <strong className="kpi-val">{counts.total || 0}</strong>
+            <small className="kpi-sub">All onboarding attempts</small>
+          </div>
           <span className="kpi-badge-ic"><Icon name="contacts" size={19} /></span>
         </div>
       </div>
 
-      <div className="toolbar">
-        <div className="row-gap">
-          {[['', 'All'], ['new', 'New'], ['contacted', 'Contacted'], ['onboarded', 'Onboarded'], ['closed', 'Closed']].map(([val, lbl]) => (
-            <button key={val || 'all'} type="button" className={`chip ${leadFilter === val ? 'on' : ''}`} onClick={() => setLeadFilter(val)}>
+      <div className="toolbar" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <div className="row-gap" style={{ flexWrap: 'wrap' }}>
+          {[
+            ['', `All Steps (${counts.total || 0})`],
+            ['in_progress', `In Process / Pending (${counts.in_progress || 0})`],
+            ['otp_sent', `Step 1: OTP Sent (${counts.otp_sent || 0})`],
+            ['otp_verified', `Step 2: Business Pending (${counts.otp_verified || 0})`],
+            ['business_filled', `Step 3: Account Pending (${counts.business_filled || 0})`],
+            ['payment_pending', `Step 4: Payment Pending (${counts.payment_pending || 0})`],
+            ['completed', `Completed ✓ (${counts.completed || 0})`],
+          ].map(([val, lbl]) => (
+            <button
+              key={val || 'all-steps'}
+              type="button"
+              className={`chip ${leadStepFilter === val ? 'on' : ''}`}
+              onClick={() => setLeadStepFilter(val)}
+            >
               {lbl}
             </button>
           ))}
         </div>
+        <select
+          value={leadFilter}
+          onChange={(e) => setLeadFilter(e.target.value)}
+          aria-label="Filter by CRM status"
+          style={{ marginLeft: 'auto' }}
+        >
+          <option value="">All CRM Statuses</option>
+          <option value="new">New</option>
+          <option value="contacted">Contacted</option>
+          <option value="onboarded">Onboarded</option>
+          <option value="closed">Closed</option>
+        </select>
       </div>
 
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Ref / Date</th>
+              <th>Ref / Last Active</th>
+              <th>Current Step / Progress</th>
               <th>Business &amp; Contact</th>
               <th>Phone &amp; Email</th>
-              <th>Industry &amp; Volume</th>
-              <th>Requirements</th>
-              <th>Status</th>
+              <th>Industry &amp; Notes</th>
+              <th>CRM Status</th>
               <th className="acts">Actions</th>
             </tr>
           </thead>
           <tbody>
-            {leads.map((l) => (
+            {leads.map((l) => {
+              const stepKey = l.current_step || (l.status === 'onboarded' ? 'completed' : 'otp_sent');
+              const meta = STEP_META[stepKey] || STEP_META.otp_sent;
+              const digits = String(l.mobile || '').replace(/\D+/g, '');
+              return (
               <tr key={l.id}>
                 <td>
                   <strong>#REQ-{String(l.id).padStart(4, '0')}</strong>
+                  <small className="muted block">{fmtTimeAgo(l.updated_at || l.created_at)}</small>
                   <small className="muted block">{fmtDate(l.created_at)}</small>
                 </td>
+                <td style={{ minWidth: 190 }}>
+                  <span className={`pill ${meta.pill}`}>{meta.label}</span>
+                  <div className="row-gap" style={{ gap: 5, marginTop: 6 }} title={meta.sub}>
+                    {[1, 2, 3, 4].map((dot) => {
+                      const filled = meta.num > dot || meta.num === 5;
+                      const current = meta.num === dot;
+                      return (
+                        <span
+                          key={dot}
+                          style={{
+                            width: 24,
+                            height: 5,
+                            borderRadius: 99,
+                            background: filled ? 'var(--ok)' : current ? 'var(--accent)' : '#e5e2f5',
+                            display: 'inline-block',
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                  <small className="muted block" style={{ marginTop: 3 }}>{meta.sub}</small>
+                </td>
                 <td>
-                  <strong>{l.business_name}</strong>
-                  <small className="muted block">{l.full_name}{l.website ? ` · ${l.website}` : ''}</small>
+                  <strong>{l.business_name || <span className="muted">Not entered yet</span>}</strong>
+                  {l.full_name && <small className="muted block">{l.full_name}{l.website ? ` · ${l.website}` : ''}</small>}
                   {(l.gstin || l.pan_number) && (
                     <small className="muted block">
                       {l.gstin ? `GST: ${l.gstin}` : ''}{l.gstin && l.pan_number ? ' · ' : ''}{l.pan_number ? `PAN: ${l.pan_number}` : ''}
@@ -1042,14 +1139,12 @@ function LeadsTab({ leadsData, leadFilter, setLeadFilter, onRefresh, onUpdateSta
                     <strong>{l.mobile}</strong>
                     {!!l.mobile_verified && <span className="pill ok" style={{ fontSize: 10.5, padding: '2px 7px' }}>Verified ✓</span>}
                   </div>
-                  <small className="muted block">{l.email}</small>
+                  <small className="muted block">{l.email || 'Email not entered yet'}</small>
                 </td>
-                <td>
+                <td style={{ maxWidth: 200 }}>
                   <span>{l.industry || '—'}</span>
-                  <small className="muted block">{l.monthly_volume || '—'}</small>
-                </td>
-                <td style={{ maxWidth: 220 }}>
-                  <small className="muted">{l.message || '—'}</small>
+                  {l.monthly_volume && <small className="muted block">{l.monthly_volume}</small>}
+                  {l.message && <small className="muted block">{l.message}</small>}
                 </td>
                 <td>
                   <select
@@ -1065,17 +1160,35 @@ function LeadsTab({ leadsData, leadFilter, setLeadFilter, onRefresh, onUpdateSta
                 </td>
                 <td className="acts">
                   <div className="acts-group">
-                    <button type="button" className="btn small primary" onClick={() => onOnboardLead(l)}>
-                      <Icon name="plus" size={13} /> Onboard
-                    </button>
-                    <button type="button" className="act-btn del" onClick={() => onDelete(l)} title="Delete request">
+                    {digits.length >= 10 && (
+                      <a
+                        href={`https://wa.me/${digits}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn small"
+                        title="Follow up on WhatsApp"
+                      >
+                        <Icon name="chat" size={13} /> WA
+                      </a>
+                    )}
+                    {l.tenant_id ? (
+                      <button type="button" className="btn small primary" onClick={() => onOpenClient && onOpenClient(l.tenant_id)}>
+                        <Icon name="external" size={13} /> Client
+                      </button>
+                    ) : (
+                      <button type="button" className="btn small primary" onClick={() => onOnboardLead(l)}>
+                        <Icon name="plus" size={13} /> Onboard
+                      </button>
+                    )}
+                    <button type="button" className="act-btn del" onClick={() => onDelete(l)} title="Delete record">
                       <Icon name="trash" size={14} />
                     </button>
                   </div>
                 </td>
               </tr>
-            ))}
-            {!leads.length && <tr><td colSpan="7" className="empty">No onboarding requests yet.</td></tr>}
+              );
+            })}
+            {!leads.length && <tr><td colSpan="7" className="empty">No onboarding records match this filter.</td></tr>}
           </tbody>
         </table>
       </div>

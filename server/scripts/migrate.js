@@ -184,11 +184,18 @@ const mysql = require('mysql2/promise');
   await addCol('broadcast_recipients', 'meta_cost', 'DECIMAL(10,4) NOT NULL DEFAULT 0.0000');
   await addCol('broadcast_recipients', 'cost_refunded', 'TINYINT(1) NOT NULL DEFAULT 0');
 
-  // 8. Multi-step Onboarding Leads KYC + Verified flag columns
+  // 8. Multi-step Onboarding Leads KYC + Verified flag + Funnel Step Tracking columns
+  await addCol('onboarding_leads', 'tenant_id', 'INT NULL AFTER id');
   await addCol('onboarding_leads', 'mobile_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
   await addCol('onboarding_leads', 'gstin', 'VARCHAR(30) NULL');
   await addCol('onboarding_leads', 'pan_number', 'VARCHAR(20) NULL');
   await addCol('onboarding_leads', 'business_address', 'TEXT NULL');
+  await addCol('onboarding_leads', 'current_step', "VARCHAR(40) NOT NULL DEFAULT 'completed'");
+  await addCol('onboarding_leads', 'updated_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
+  await addIndex('onboarding_leads', 'idx_leads_step', 'current_step, id');
+  await conn.query("ALTER TABLE onboarding_leads MODIFY COLUMN full_name VARCHAR(120) NOT NULL DEFAULT ''");
+  await conn.query("ALTER TABLE onboarding_leads MODIFY COLUMN email VARCHAR(150) NOT NULL DEFAULT ''");
+  await conn.query("ALTER TABLE onboarding_leads MODIFY COLUMN business_name VARCHAR(160) NOT NULL DEFAULT ''");
 
   // Seed default platform GST, Client Rates & WhatsApp/Meta Cost settings if missing
   const defaults = [

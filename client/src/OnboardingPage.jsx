@@ -70,6 +70,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
   const [mobile, setMobile] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [otpPhone, setOtpPhone] = useState('');
+  const [otpLeadId, setOtpLeadId] = useState(null);
   const [otpCode, setOtpCode] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [verifyToken, setVerifyToken] = useState('');
@@ -163,6 +164,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
         throw new Error(d.error || 'Could not send OTP on WhatsApp.');
       }
       setOtpPhone(d.phone || digits);
+      if (d.lead_id) setOtpLeadId(d.lead_id);
       setOtpSent(true);
       setOtpCode('');
       setCooldown(Number(d.cooldown || 30));
@@ -187,11 +189,12 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
       const r = await fetch('/api/public/onboarding/verify-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: otpPhone || cleanLocalDigits(), code: cleanCode }),
+        body: JSON.stringify({ phone: otpPhone || cleanLocalDigits(), code: cleanCode, lead_id: otpLeadId || undefined }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'OTP verification failed.');
       setVerifyToken(d.verify_token || '');
+      if (d.lead_id) setOtpLeadId(d.lead_id);
       setVerifiedPhone(d.phone || otpPhone);
       setVerifiedNoticeSent(!!d.verified_msg_sent);
       setStep(2);
@@ -201,7 +204,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
     setBusy(false);
   }
 
-  function handleNextBusiness(e) {
+  async function handleNextBusiness(e) {
     e.preventDefault();
     setErr('');
     if (!verifyToken) {
@@ -223,7 +226,29 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
       setErr('Invalid PAN Number format (expected 10 characters, e.g. ABCDE1234F).');
       return;
     }
-    setStep(3);
+    setBusy(true);
+    try {
+      const r = await fetch('/api/public/onboarding/save-business', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          verify_token: verifyToken,
+          business_name: businessName.trim(),
+          industry,
+          gstin: cleanGst,
+          pan_number: cleanPan,
+          business_address: businessAddress.trim(),
+          website: website.trim(),
+          monthly_volume: monthlyVolume,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Could not save business details.');
+      setStep(3);
+    } catch (e2) {
+      setErr(e2.message);
+    }
+    setBusy(false);
   }
 
   function enterDashboard(authPayload, extraMsg) {
@@ -668,8 +693,8 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                   <button type="button" className="btn" onClick={() => { setStep(1); setErr(''); }}>
                     ← Back
                   </button>
-                  <button type="submit" className="btn primary">
-                    Next: Personal &amp; Login Details →
+                  <button type="submit" className="btn primary" disabled={busy}>
+                    {busy ? 'Saving Business Details…' : 'Next: Personal & Login Details →'}
                   </button>
                 </div>
               </form>

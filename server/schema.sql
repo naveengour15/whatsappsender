@@ -291,11 +291,12 @@ CREATE TABLE IF NOT EXISTS broadcast_recipients (
 
 CREATE TABLE IF NOT EXISTS onboarding_leads (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
-  full_name VARCHAR(120) NOT NULL,
+  tenant_id INT NULL,
+  full_name VARCHAR(120) NOT NULL DEFAULT '',
   mobile VARCHAR(30) NOT NULL,
   mobile_verified TINYINT(1) NOT NULL DEFAULT 0,
-  email VARCHAR(150) NOT NULL,
-  business_name VARCHAR(160) NOT NULL,
+  email VARCHAR(150) NOT NULL DEFAULT '',
+  business_name VARCHAR(160) NOT NULL DEFAULT '',
   industry VARCHAR(80) NULL,
   gstin VARCHAR(30) NULL,
   pan_number VARCHAR(20) NULL,
@@ -303,10 +304,13 @@ CREATE TABLE IF NOT EXISTS onboarding_leads (
   website VARCHAR(255) NULL,
   monthly_volume VARCHAR(60) NULL,
   message TEXT NULL,
+  current_step VARCHAR(40) NOT NULL DEFAULT 'otp_sent',
   status ENUM('new','contacted','onboarded','closed') NOT NULL DEFAULT 'new',
   admin_notes VARCHAR(500) NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_leads_status (status, id)
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_leads_status (status, id),
+  INDEX idx_leads_step (current_step, id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS onboarding_otps (

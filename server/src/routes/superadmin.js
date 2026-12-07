@@ -1058,19 +1058,45 @@ router.post('/payments/manual', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-// 10. Landing Page Onboarding Requests (Leads CRM)
+// 10. Landing Page & Multi-Step Onboarding Funnel Tracker (Leads CRM)
 router.get('/leads', async (req, res, next) => {
   try {
     const status = req.query.status;
-    const where = status && ['new', 'contacted', 'onboarded', 'closed'].includes(status) ? 'WHERE status=?' : '';
-    const args = where ? [status] : [];
-    const [rows] = await pool.query(`SELECT * FROM onboarding_leads ${where} ORDER BY id DESC LIMIT 200`, args);
+    const step = req.query.step;
+    const conds = [];
+    const args = [];
+    if (status && ['new', 'contacted', 'onboarded', 'closed'].includes(status)) {
+      conds.push('l.status=?');
+      args.push(status);
+    }
+    if (step === 'in_progress') {
+      conds.push("l.current_step IN ('otp_sent','otp_verified','business_filled','payment_pending')");
+    } else if (step && ['otp_sent', 'otp_verified', 'business_filled', 'payment_pending', 'completed'].includes(step)) {
+      conds.push('l.current_step=?');
+      args.push(step);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const [rows] = await pool.query(
+      `SELECT l.*, t.status AS tenant_status, t.wallet_balance AS tenant_wallet_balance
+       FROM onboarding_leads l
+       LEFT JOIN tenants t ON t.id = l.tenant_id
+       ${where}
+       ORDER BY l.updated_at DESC, l.id DESC
+       LIMIT 250`,
+      args
+    );
     const [[counts]] = await pool.query(
       `SELECT
         COUNT(*) AS total,
         COALESCE(SUM(status='new'), 0) AS new_count,
         COALESCE(SUM(status='contacted'), 0) AS contacted_count,
-        COALESCE(SUM(status='onboarded'), 0) AS onboarded_count
+        COALESCE(SUM(status='onboarded' OR current_step='completed'), 0) AS onboarded_count,
+        COALESCE(SUM(current_step IN ('otp_sent','otp_verified','business_filled','payment_pending')), 0) AS in_progress_count,
+        COALESCE(SUM(current_step='otp_sent'), 0) AS otp_sent_count,
+        COALESCE(SUM(current_step='otp_verified'), 0) AS otp_verified_count,
+        COALESCE(SUM(current_step='business_filled'), 0) AS business_filled_count,
+        COALESCE(SUM(current_step='payment_pending'), 0) AS payment_pending_count,
+        COALESCE(SUM(current_step='completed'), 0) AS completed_count
        FROM onboarding_leads`
     );
     res.json({
@@ -1079,8 +1105,17 @@ router.get('/leads', async (req, res, next) => {
         new: Number(counts.new_count || 0),
         contacted: Number(counts.contacted_count || 0),
         onboarded: Number(counts.onboarded_count || 0),
+        in_progress: Number(counts.in_progress_count || 0),
+        otp_sent: Number(counts.otp_sent_count || 0),
+        otp_verified: Number(counts.otp_verified_count || 0),
+        business_filled: Number(counts.business_filled_count || 0),
+        payment_pending: Number(counts.payment_pending_count || 0),
+        completed: Number(counts.completed_count || 0),
       },
-      leads: rows,
+      leads: rows.map((r) => ({
+        ...r,
+        tenant_wallet_balance: r.tenant_wallet_balance !== null && r.tenant_wallet_balance !== undefined ? Number(r.tenant_wallet_balance) : null,
+      })),
     });
   } catch (e) { next(e); }
 });

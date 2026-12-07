@@ -122,12 +122,21 @@ async function settlePaymentRecord(pay, razorpayPaymentId, { io = null, leadId =
     );
 
     if (leadId) {
-      await pool.query(`UPDATE onboarding_leads SET status='onboarded' WHERE id=?`, [leadId]).catch(() => {});
-    } else if (tenant?.contact_email) {
       await pool.query(
-        `UPDATE onboarding_leads SET status='onboarded' WHERE email=? AND status != 'onboarded' ORDER BY id DESC LIMIT 1`,
-        [tenant.contact_email]
+        `UPDATE onboarding_leads SET status='onboarded', current_step='completed', tenant_id=? WHERE id=?`,
+        [pay.tenant_id, leadId]
       ).catch(() => {});
+    } else {
+      const [uByTenant] = await pool.query(
+        `UPDATE onboarding_leads SET status='onboarded', current_step='completed' WHERE tenant_id=?`,
+        [pay.tenant_id]
+      ).catch(() => [{ affectedRows: 0 }]);
+      if (!uByTenant?.affectedRows && tenant?.contact_email) {
+        await pool.query(
+          `UPDATE onboarding_leads SET status='onboarded', current_step='completed', tenant_id=? WHERE email=? AND current_step != 'completed' ORDER BY id DESC LIMIT 1`,
+          [pay.tenant_id, tenant.contact_email]
+        ).catch(() => {});
+      }
     }
 
     // Send Super Admin's configured WhatsApp Welcome/Success message
