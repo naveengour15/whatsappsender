@@ -38,11 +38,14 @@ async function getRazorpayConfig() {
   const map = await loadSettingsMap();
   const dbKeyId = String(map.razorpay_key_id || '').trim();
   const dbSecret = String(map.razorpay_key_secret || '').trim();
+  const dbWhSecret = String(map.razorpay_webhook_secret || '').trim();
   const envKeyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
   const envSecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
+  const envWhSecret = String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
 
   const key_id = dbKeyId || envKeyId;
   const key_secret = dbSecret || envSecret;
+  const webhook_secret = dbWhSecret || envWhSecret;
   const source = (dbKeyId || dbSecret) ? 'db' : (envKeyId && envSecret ? 'env' : 'none');
   const toggleOn = map.razorpay_enabled === undefined ? true : map.razorpay_enabled !== '0' && map.razorpay_enabled !== 'false';
   const configured = !!(key_id && key_secret);
@@ -56,6 +59,7 @@ async function getRazorpayConfig() {
     source,
     key_id,
     key_secret,
+    webhook_secret,
   };
 }
 
@@ -65,11 +69,24 @@ async function getPlatformSettings() {
   const rzp = await getRazorpayConfig();
   const mkText = Number(map.default_rate_marketing ?? 0.95);
   const metaMkText = Number(map.meta_rate_marketing ?? 0.78);
+  const obToggle = map.onboarding_fee_enabled === undefined
+    ? true
+    : map.onboarding_fee_enabled !== '0' && map.onboarding_fee_enabled !== 'false';
+  const obTotal = Math.max(0, Number(map.onboarding_total_amount ?? 12000));
+  const obSetup = Math.min(obTotal, Math.max(0, Number(map.onboarding_setup_fee ?? 3500)));
+  const obWalletCredit = Number(Math.max(0, obTotal - obSetup).toFixed(2));
   const val = {
     company_name: map.company_name || 'FSR WhatsApp SaaS',
     company_gstin: map.company_gstin || '',
     gst_percent: Number(map.gst_percent ?? 18),
     recharge_amounts: parseRechargeAmounts(map.recharge_amounts),
+    onboarding: {
+      enabled: obToggle && obTotal > 0,
+      toggle_on: obToggle,
+      total_amount: obTotal,
+      setup_fee: obSetup,
+      wallet_credit: obWalletCredit,
+    },
     rates: {
       MARKETING: mkText,
       MARKETING_TEXT: mkText,
@@ -99,6 +116,8 @@ async function getPlatformSettings() {
       key_id: rzp.key_id,
       secret_set: !!rzp.key_secret,
       secret_masked: maskSecret(rzp.key_secret),
+      webhook_secret_set: !!rzp.webhook_secret,
+      webhook_secret_masked: maskSecret(rzp.webhook_secret),
     },
   };
   settingsCache = { val, exp: Date.now() + SETTINGS_TTL };
@@ -149,12 +168,47 @@ async function updatePlatformSettings(patch = {}) {
       ['razorpay_enabled', flag]
     );
   }
+  if (patch.onboarding_fee_enabled !== undefined) {
+    const flag = patch.onboarding_fee_enabled === false || patch.onboarding_fee_enabled === '0' || patch.onboarding_fee_enabled === 'false' ? '0' : '1';
+    await pool.query(
+      'INSERT INTO platform_settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v=VALUES(v)',
+      ['onboarding_fee_enabled', flag]
+    );
+  }
+  if (patch.onboarding_total_amount !== undefined || patch.onboarding_setup_fee !== undefined) {
+    const cur = await loadSettingsMap();
+    const nextTotal = patch.onboarding_total_amount !== undefined
+      ? Math.max(0, Number(patch.onboarding_total_amount) || 0)
+      : Math.max(0, Number(cur.onboarding_total_amount ?? 12000));
+    const nextSetup = patch.onboarding_setup_fee !== undefined
+      ? Math.max(0, Number(patch.onboarding_setup_fee) || 0)
+      : Math.max(0, Number(cur.onboarding_setup_fee ?? 3500));
+    if (nextSetup > nextTotal) {
+      throw new Error('WhatsApp Setup Charge cannot be greater than Total Onboarding Amount.');
+    }
+    await pool.query(
+      'INSERT INTO platform_settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v=VALUES(v)',
+      ['onboarding_total_amount', String(nextTotal)]
+    );
+    await pool.query(
+      'INSERT INTO platform_settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v=VALUES(v)',
+      ['onboarding_setup_fee', String(nextSetup)]
+    );
+  }
   if (patch.clear_razorpay_secret) {
     await pool.query('DELETE FROM platform_settings WHERE k=?', ['razorpay_key_secret']);
   } else if (patch.razorpay_key_secret !== undefined && String(patch.razorpay_key_secret).trim() !== '') {
     await pool.query(
       'INSERT INTO platform_settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v=VALUES(v)',
       ['razorpay_key_secret', String(patch.razorpay_key_secret).trim()]
+    );
+  }
+  if (patch.clear_razorpay_webhook_secret) {
+    await pool.query('DELETE FROM platform_settings WHERE k=?', ['razorpay_webhook_secret']);
+  } else if (patch.razorpay_webhook_secret !== undefined && String(patch.razorpay_webhook_secret).trim() !== '') {
+    await pool.query(
+      'INSERT INTO platform_settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v=VALUES(v)',
+      ['razorpay_webhook_secret', String(patch.razorpay_webhook_secret).trim()]
     );
   }
   invalidateSettingsCache();

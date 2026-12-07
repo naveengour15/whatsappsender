@@ -4,8 +4,13 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const { sign } = require('../lib/auth');
-const { getTenantWithPlan } = require('../lib/tenant');
-const { getTenantRates } = require('../lib/wallet');
+const { getTenantWithPlan, invalidateTenantCache } = require('../lib/tenant');
+const { getPlatformSettings, getRazorpayConfig, getTenantRates } = require('../lib/wallet');
+const {
+  verifyCheckoutSignature,
+  fetchAndVerifyRazorpayPayment,
+  settlePaymentRecord,
+} = require('../lib/razorpayVerify');
 const {
   normalizePhone,
   getSystemWaConfig,
@@ -56,7 +61,18 @@ function getClientIp(req) {
   return req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
 }
 
-// Public company brand name (no sensitive data, no pricing)
+function verifyPayToken(token) {
+  if (!token) return null;
+  try {
+    const decoded = jwt.verify(String(token), jwtSecret());
+    if (decoded?.purpose !== 'onboarding_pay' || !decoded?.tenant_id || !decoded?.user_id) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+// Public company brand name (no sensitive data, no pricing on Landing Page)
 router.get('/brand', async (req, res) => {
   try {
     const [[row]] = await pool.query("SELECT v FROM platform_settings WHERE k='company_name' LIMIT 1");
@@ -66,10 +82,15 @@ router.get('/brand', async (req, res) => {
   }
 });
 
-// Public onboarding wizard configuration (never leaks secrets or pricing)
+// Public onboarding wizard configuration (never leaks secrets)
 router.get('/onboarding-config', async (req, res) => {
   try {
-    const cfg = await getSystemWaConfig(false);
+    const [cfg, platform, rzp] = await Promise.all([
+      getSystemWaConfig(false),
+      getPlatformSettings(),
+      getRazorpayConfig(),
+    ]);
+    const ob = platform.onboarding || { enabled: true, total_amount: 12000, setup_fee: 3500, wallet_credit: 8500 };
     res.json({
       company_name: cfg.company_name,
       whatsapp_otp_enabled: cfg.enabled,
@@ -77,6 +98,13 @@ router.get('/onboarding-config', async (req, res) => {
       display_phone: cfg.display_phone || '',
       screen_success_title: cfg.screen_success_title,
       screen_success_msg: cfg.screen_success_msg,
+      onboarding: {
+        enabled: !!ob.enabled,
+        total_amount: Number(ob.total_amount || 0),
+        setup_fee: Number(ob.setup_fee || 0),
+        wallet_credit: Number(ob.wallet_credit || 0),
+        razorpay_enabled: !!rzp.enabled,
+      },
     });
   } catch {
     res.json({
@@ -86,6 +114,7 @@ router.get('/onboarding-config', async (req, res) => {
       display_phone: '',
       screen_success_title: 'Onboarding Complete!',
       screen_success_msg: 'Your WhatsApp Business workspace is active and ready to use.',
+      onboarding: { enabled: true, total_amount: 12000, setup_fee: 3500, wallet_credit: 8500, razorpay_enabled: false },
     });
   }
 });
@@ -225,7 +254,7 @@ router.post('/onboarding/verify-otp', async (req, res) => {
   }
 });
 
-// Step 3 -> Instant Direct Client Onboarding + Auto-Login + WhatsApp Success Message
+// Step 3 -> Register Workspace (Inactive if Onboarding Payment required; Active + Auto-Login if free)
 router.post('/onboarding/complete', async (req, res, next) => {
   const conn = await pool.getConnection();
   try {
@@ -285,23 +314,36 @@ router.post('/onboarding/complete', async (req, res, next) => {
       });
     }
 
+    const [platform, rzp, sysWa] = await Promise.all([
+      getPlatformSettings(),
+      getRazorpayConfig(),
+      getSystemWaConfig(false),
+    ]);
+    const ob = platform.onboarding || { enabled: true, total_amount: 12000, setup_fee: 3500, wallet_credit: 8500 };
+    const paymentRequired = !!(ob.enabled && Number(ob.total_amount) > 0);
+    const initialStatus = paymentRequired ? 'inactive' : 'active';
+    const leadStatus = paymentRequired ? 'new' : 'onboarded';
+
     const displayMobile = `+${cleanPhone}`;
     const slug = await uniqueSlug(conn, cleanBiz);
     const passwordHash = await bcrypt.hash(cleanPassword, 10);
-    const noteSummary = [cleanInd, cleanVol, cleanMsg].filter(Boolean).join(' · ').slice(0, 250) || 'Self-onboarded via WhatsApp OTP';
+    const noteSummary = [
+      paymentRequired ? `Registered Inactive (Pending Onboarding Payment ₹${ob.total_amount})` : 'Self-onboarded via WhatsApp OTP',
+      cleanInd, cleanVol, cleanMsg,
+    ].filter(Boolean).join(' · ').slice(0, 250);
 
     await conn.beginTransaction();
 
-    // 1. Create active Client Workspace with pre-filled Company Profile & KYC
+    // 1. Create Client Workspace (Inactive until Razorpay payment succeeds; Active if fee disabled)
     const [tr] = await conn.query(
       `INSERT INTO tenants (
         name, slug, status,
         contact_full_name, contact_mobile, contact_email,
         business_name, gstin, pan_number, business_address, website,
         max_numbers, max_agents, max_contacts, notes
-      ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, 1, 3, 10000, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 3, 10000, ?)`,
       [
-        cleanBiz, slug,
+        cleanBiz, slug, initialStatus,
         cleanName, displayMobile, cleanEmail,
         cleanBiz, cleanGst, cleanPan, cleanAddr, cleanSite,
         noteSummary,
@@ -316,23 +358,68 @@ router.post('/onboarding/complete', async (req, res, next) => {
     );
     const userId = ur.insertId;
 
-    // 3. Log in onboarding_leads as already 'onboarded' for Super Admin visibility
+    // 3. Log in onboarding_leads for Super Admin visibility
     const [lr] = await conn.query(
       `INSERT INTO onboarding_leads
         (full_name, mobile, mobile_verified, email, business_name, industry, gstin, pan_number, business_address, website, monthly_volume, message, status)
-       VALUES (?,?,1,?,?,?,?,?,?,?,?,?,'onboarded')`,
+       VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?)`,
       [
         cleanName, displayMobile, cleanEmail, cleanBiz,
-        cleanInd, cleanGst, cleanPan, cleanAddr, cleanSite, cleanVol, cleanMsg,
+        cleanInd, cleanGst, cleanPan, cleanAddr, cleanSite, cleanVol, cleanMsg, leadStatus,
       ]
     );
+    const leadId = lr.insertId;
 
     await conn.commit();
 
-    const ref = `REQ-${String(lr.insertId).padStart(4, '0')}`;
-    const sysWa = await getSystemWaConfig(false);
+    const ref = `REQ-${String(leadId).padStart(4, '0')}`;
+    const io = req.app.get('io');
+    if (io) {
+      io.to('super_admin').emit('lead:new', {
+        id: leadId,
+        tenant_id: tenantId,
+        full_name: cleanName,
+        business_name: cleanBiz,
+        mobile_verified: true,
+        status: initialStatus,
+      });
+    }
 
-    // 4. Send Super Admin's configured WhatsApp Success Message
+    // If Onboarding Payment is required -> return inactive registration + pay_token for Step 4 Razorpay Checkout
+    if (paymentRequired) {
+      const payToken = jwt.sign(
+        {
+          purpose: 'onboarding_pay',
+          tenant_id: tenantId,
+          user_id: userId,
+          lead_id: leadId,
+          phone: cleanPhone,
+          name: cleanName,
+          email: cleanEmail,
+          business: cleanBiz,
+          ref,
+        },
+        jwtSecret(),
+        { expiresIn: '2h' }
+      );
+
+      return res.json({
+        ok: true,
+        payment_required: true,
+        status: 'inactive',
+        tenant_id: tenantId,
+        ref,
+        pay_token: payToken,
+        onboarding: {
+          total_amount: Number(ob.total_amount),
+          setup_fee: Number(ob.setup_fee),
+          wallet_credit: Number(ob.wallet_credit),
+          razorpay_enabled: !!rzp.enabled,
+        },
+      });
+    }
+
+    // If Onboarding Charge is OFF -> activate immediately, send WhatsApp success & auto-login
     let whatsappSent = false;
     let whatsappError = null;
     try {
@@ -347,20 +434,6 @@ router.post('/onboarding/complete', async (req, res, next) => {
       whatsappError = waErr.message;
     }
 
-    // 5. Notify Super Admin live
-    const io = req.app.get('io');
-    if (io) {
-      io.to('super_admin').emit('lead:new', {
-        id: lr.insertId,
-        tenant_id: tenantId,
-        full_name: cleanName,
-        business_name: cleanBiz,
-        mobile_verified: true,
-        auto_onboarded: true,
-      });
-    }
-
-    // 6. Hydrate full auth session payload for instant auto-login
     let tenant = await getTenantWithPlan(tenantId);
     const w = await getTenantRates(tenantId);
     tenant = { ...tenant, wallet_balance: w.wallet_balance, gstin: w.gstin, rates: w.rates };
@@ -375,6 +448,8 @@ router.post('/onboarding/complete', async (req, res, next) => {
 
     res.json({
       ok: true,
+      payment_required: false,
+      status: 'active',
       token: sign(authUser),
       user: { ...authUser, tenant },
       tenant_id: tenantId,
@@ -391,6 +466,183 @@ router.post('/onboarding/complete', async (req, res, next) => {
   } finally {
     conn.release();
   }
+});
+
+// Step 4a: Create Razorpay Order for Onboarding Charge (Authoritative DB amounts!)
+router.post('/onboarding/payment/order', async (req, res, next) => {
+  try {
+    const payCtx = verifyPayToken(req.body?.pay_token);
+    if (!payCtx) {
+      return res.status(401).json({ error: 'Onboarding payment session expired. Please contact support or restart.' });
+    }
+
+    const [[t]] = await pool.query('SELECT id, name, status FROM tenants WHERE id=?', [payCtx.tenant_id]);
+    if (!t) return res.status(404).json({ error: 'Registered workspace not found.' });
+    if (t.status === 'active') {
+      return res.status(400).json({ error: 'This workspace is already active! Please sign in via Client Login.' });
+    }
+
+    const [platform, rzp] = await Promise.all([getPlatformSettings(), getRazorpayConfig()]);
+    if (!rzp.enabled) {
+      return res.status(400).json({
+        error: 'Online Razorpay checkout is not configured yet in Super Admin -> Payment, Rates & GST.',
+      });
+    }
+
+    const ob = platform.onboarding || { enabled: true, total_amount: 12000, setup_fee: 3500, wallet_credit: 8500 };
+    const totalAmount = Number(ob.total_amount || 0);
+    const setupFee = Number(ob.setup_fee || 0);
+    const walletCredit = Number(ob.wallet_credit || 0);
+
+    if (totalAmount <= 0) {
+      return res.status(400).json({ error: 'Onboarding payment amount is not configured.' });
+    }
+
+    const amountPaise = Math.round(totalAmount * 100);
+    const auth = Buffer.from(`${rzp.key_id}:${rzp.key_secret}`).toString('base64');
+    const r = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt: `ob${payCtx.tenant_id}_${Date.now()}`,
+        notes: {
+          purpose: 'onboarding',
+          tenant_id: String(payCtx.tenant_id),
+          total_amount: String(totalAmount),
+          setup_fee: String(setupFee),
+          wallet_credit: String(walletCredit),
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const order = await r.json().catch(() => ({}));
+    if (!r.ok || !order.id) {
+      return res.status(400).json({ error: order?.error?.description || 'Failed to create Razorpay onboarding order.' });
+    }
+
+    await pool.query(
+      `INSERT INTO payments (tenant_id, purpose, plan_name, base_amount, gst_percent, gst_amount, total_amount, amount, currency, method, status, period_days, razorpay_order_id, notes)
+       VALUES (?, 'onboarding', 'Onboarding Activation', ?, 0, 0, ?, ?, 'INR', 'razorpay', 'created', 0, ?, ?)`,
+      [
+        payCtx.tenant_id,
+        walletCredit,
+        totalAmount,
+        Math.round(totalAmount),
+        order.id,
+        `Onboarding ₹${totalAmount} (WhatsApp Setup ₹${setupFee} + Wallet Credit ₹${walletCredit})`,
+      ]
+    );
+
+    res.json({
+      order_id: order.id,
+      amount: amountPaise,
+      currency: 'INR',
+      key_id: rzp.key_id,
+      company_name: platform.company_name || 'FSR WhatsApp SaaS',
+      total_amount: totalAmount,
+      setup_fee: setupFee,
+      wallet_credit: walletCredit,
+      prefill: {
+        name: payCtx.name,
+        email: payCtx.email,
+        contact: `+${payCtx.phone}`,
+      },
+    });
+  } catch (e) { next(e); }
+});
+
+// Step 4b: Verify Razorpay Onboarding Payment (HMAC + Live Gateway API Check) -> Activate -> Credit Wallet -> Auto-Login!
+router.post('/onboarding/payment/verify', async (req, res, next) => {
+  try {
+    const payCtx = verifyPayToken(req.body?.pay_token);
+    if (!payCtx) {
+      return res.status(401).json({ error: 'Onboarding payment session expired.' });
+    }
+
+    const rzp = await getRazorpayConfig();
+    if (!rzp.enabled) return res.status(400).json({ error: 'Razorpay not configured.' });
+
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ error: 'Missing payment verification details.' });
+    }
+
+    // Layer 1: HMAC-SHA256 Checkout Signature Check
+    if (!verifyCheckoutSignature({
+      orderId: razorpay_order_id,
+      paymentId: razorpay_payment_id,
+      signature: razorpay_signature,
+      keySecret: rzp.key_secret,
+    })) {
+      await pool.query(
+        `UPDATE payments SET status='failed' WHERE razorpay_order_id=? AND tenant_id=? AND status='created'`,
+        [razorpay_order_id, payCtx.tenant_id]
+      );
+      return res.status(400).json({ error: 'Payment signature verification failed.' });
+    }
+
+    const [[pay]] = await pool.query(
+      `SELECT * FROM payments WHERE razorpay_order_id=? AND tenant_id=? AND purpose='onboarding'`,
+      [razorpay_order_id, payCtx.tenant_id]
+    );
+    if (!pay) return res.status(404).json({ error: 'Onboarding payment order not found.' });
+
+    const totalPaid = Number(pay.total_amount || 0);
+    const walletCredit = Number(pay.base_amount || 0);
+    const setupFee = Number(Math.max(0, totalPaid - walletCredit).toFixed(2));
+
+    // Layer 2: Live Server-to-Server Razorpay Gateway Status & Exact Amount Verification
+    if (pay.status !== 'paid') {
+      try {
+        await fetchAndVerifyRazorpayPayment(rzp, {
+          orderId: razorpay_order_id,
+          paymentId: razorpay_payment_id,
+          expectedAmountInr: totalPaid,
+        });
+      } catch (gwErr) {
+        return res.status(400).json({ error: gwErr.message });
+      }
+    }
+
+    // Layer 3: Atomic Idempotent Settlement (shared with /webhook/razorpay — zero double-credit!)
+    const settled = await settlePaymentRecord(pay, razorpay_payment_id, {
+      io: req.app.get('io'),
+      leadId: payCtx.lead_id,
+      source: 'verify',
+    });
+
+    const sysWa = await getSystemWaConfig(false);
+
+    // Hydrate newly active workspace + wallet balance for instant auto-login!
+    invalidateTenantCache(payCtx.tenant_id);
+    let tenant = await getTenantWithPlan(payCtx.tenant_id);
+    const w = await getTenantRates(payCtx.tenant_id);
+    tenant = { ...tenant, wallet_balance: w.wallet_balance, gstin: w.gstin, rates: w.rates };
+
+    const authUser = {
+      id: payCtx.user_id,
+      name: payCtx.name,
+      email: payCtx.email,
+      role: 'admin',
+      tenant_id: payCtx.tenant_id,
+    };
+
+    res.json({
+      ok: true,
+      token: sign(authUser),
+      user: { ...authUser, tenant },
+      ref: payCtx.ref,
+      total_amount: totalPaid,
+      setup_fee: setupFee,
+      wallet_credit: walletCredit,
+      wallet_balance: w.wallet_balance,
+      whatsapp_sent: !!settled.whatsapp_sent,
+      screen_success_title: sysWa.screen_success_title,
+      screen_success_msg: sysWa.screen_success_msg,
+    });
+  } catch (e) { next(e); }
 });
 
 module.exports = router;

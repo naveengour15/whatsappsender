@@ -3,6 +3,7 @@ import { api } from './api.js';
 import { Avatar, Icon, RingGauge } from './ui.jsx';
 import CompanyProfilePage from './CompanyProfilePage.jsx';
 import SystemWhatsappTab from './SystemWhatsappTab.jsx';
+import SetupChargesTab from './SetupChargesTab.jsx';
 
 const fmtDate = (d) => (d ? new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : 'No Expiry');
 const toDateInput = (d) => (d ? new Date(d).toISOString().slice(0, 10) : '');
@@ -29,11 +30,12 @@ const NAV = [
   ['clients', 'Clients & Wallets', 'contacts'],
   ['leads', 'Onboarding Requests', 'bell'],
   ['syswa', 'System WhatsApp', 'chat'],
+  ['setup-charges', 'Setup Charges', 'layers'],
   ['billing', 'Billing & GST Ledger', 'wallet'],
   ['settings', 'Payment, Rates & GST', 'settings'],
 ];
 
-const SUPER_TABS = new Set(['overview', 'clients', 'leads', 'syswa', 'billing', 'settings']);
+const SUPER_TABS = new Set(['overview', 'clients', 'leads', 'syswa', 'setup-charges', 'billing', 'settings']);
 const HUB_SECTIONS = new Set(['profile', 'numbers', 'templates', 'rates', 'wallet', 'campaigns', 'security']);
 
 function readSuperRouteFromHash() {
@@ -305,6 +307,7 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
                   <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter by status">
                     <option value="">All Statuses</option>
                     <option value="active">Active</option>
+                    <option value="inactive">Inactive (Unpaid)</option>
                     <option value="trial">Trial</option>
                     <option value="expired">Expired</option>
                     <option value="suspended">Suspended</option>
@@ -327,11 +330,13 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
                       {tenants.map((t) => {
                         const stBadge = t.status === 'suspended'
                           ? ['bad', 'Suspended']
-                          : t.is_expired
-                            ? ['bad', 'Expired']
-                            : t.status === 'trial'
-                              ? ['warn', 'Trial']
-                              : ['ok', 'Active'];
+                          : t.status === 'inactive'
+                            ? ['warn', 'Inactive (Unpaid)']
+                            : t.is_expired
+                              ? ['bad', 'Expired']
+                              : t.status === 'trial'
+                                ? ['warn', 'Trial']
+                                : ['ok', 'Active'];
                         return (
                           <tr key={t.id}>
                             <td>
@@ -458,6 +463,13 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
 
             {tab === 'syswa' && <SystemWhatsappTab onNotice={setNotice} />}
 
+            {tab === 'setup-charges' && (
+              <SetupChargesTab
+                onOpenClient={(tid) => openClientHub(tid, 'wallet')}
+                onGoSettings={() => go('settings')}
+              />
+            )}
+
             {tab === 'billing' && (
               <>
                 <div className="page-head">
@@ -576,6 +588,14 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
                       onSaved={(next) => {
                         setSysSettings(next);
                         setNotice({ ok: true, text: 'Razorpay payment gateway settings saved and active immediately.' });
+                        reloadAll();
+                      }}
+                    />
+                    <OnboardingChargeSettings
+                      settings={sysSettings}
+                      onSaved={(next) => {
+                        setSysSettings(next);
+                        setNotice({ ok: true, text: 'Onboarding charge & wallet credit split updated!' });
                         reloadAll();
                       }}
                     />
@@ -1068,10 +1088,13 @@ function RazorpayGatewaySettings({ settings, onSaved }) {
   const [enabled, setEnabled] = useState(rzp.toggle_on ?? true);
   const [keyId, setKeyId] = useState(rzp.key_id || '');
   const [keySecret, setKeySecret] = useState('');
+  const [webhookSecret, setWebhookSecret] = useState('');
   const [showSecret, setShowSecret] = useState(false);
+  const [copiedWh, setCopiedWh] = useState(false);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState(null);
+  const webhookUrl = `${window.location.origin}/webhook/razorpay`;
 
   useEffect(() => {
     const r = settings.razorpay || {};
@@ -1089,8 +1112,10 @@ function RazorpayGatewaySettings({ settings, onSaved }) {
         razorpay_key_id: keyId.trim(),
       };
       if (keySecret.trim()) body.razorpay_key_secret = keySecret.trim();
+      if (webhookSecret.trim()) body.razorpay_webhook_secret = webhookSecret.trim();
       const next = await api('/super/settings', { method: 'PATCH', body });
       setKeySecret('');
+      setWebhookSecret('');
       onSaved(next);
       setStatusMsg({ ok: true, text: 'Razorpay settings saved! Clients can now recharge wallets online via Razorpay.' });
     } catch (err) {
@@ -1171,6 +1196,36 @@ function RazorpayGatewaySettings({ settings, onSaved }) {
           </div>
           <small className="muted">Stored securely on server; never exposed to client browsers.</small>
         </label>
+
+        <label className="wide">
+          Razorpay Background Webhook Secret {rzp.webhook_secret_set ? '(Saved · Active)' : '(Recommended — Auto-credits even if browser drops)'}
+          <div className="row-gap">
+            <input
+              type={showSecret ? 'text' : 'password'}
+              value={webhookSecret}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+              placeholder={rzp.webhook_secret_set ? `Saved: ${rzp.webhook_secret_masked} — leave blank to keep` : 'Paste Webhook Secret from Razorpay Dashboard → Webhooks'}
+              autoComplete="new-password"
+              style={{ flex: 1 }}
+            />
+          </div>
+          <div className="row-between" style={{ marginTop: 6, flexWrap: 'wrap', gap: 8 }}>
+            <small className="muted">
+              Webhook URL: <code>{webhookUrl}</code> · Enable events: <strong>payment.captured</strong>, <strong>order.paid</strong>, <strong>payment.failed</strong>
+            </small>
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                navigator.clipboard?.writeText(webhookUrl);
+                setCopiedWh(true);
+                setTimeout(() => setCopiedWh(false), 1500);
+              }}
+            >
+              <Icon name={copiedWh ? 'check' : 'copy'} size={13} /> {copiedWh ? 'Copied!' : 'Copy Webhook URL'}
+            </button>
+          </div>
+        </label>
       </div>
 
       {statusMsg && <div className={statusMsg.ok ? 'notice ok mt' : 'notice bad mt'}>{statusMsg.text}</div>}
@@ -1187,6 +1242,113 @@ function RazorpayGatewaySettings({ settings, onSaved }) {
             {busy ? 'Saving…' : 'Save Razorpay Settings'}
           </button>
         </div>
+      </div>
+    </form>
+  );
+}
+
+function OnboardingChargeSettings({ settings, onSaved }) {
+  const ob = settings.onboarding || { toggle_on: true, total_amount: 12000, setup_fee: 3500, wallet_credit: 8500 };
+  const [enabled, setEnabled] = useState(ob.toggle_on ?? true);
+  const [totalAmount, setTotalAmount] = useState(String(ob.total_amount ?? 12000));
+  const [setupFee, setSetupFee] = useState(String(ob.setup_fee ?? 3500));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    const cur = settings.onboarding || {};
+    setEnabled(cur.toggle_on ?? true);
+    setTotalAmount(String(cur.total_amount ?? 12000));
+    setSetupFee(String(cur.setup_fee ?? 3500));
+  }, [settings]);
+
+  const numTotal = Math.max(0, Number(totalAmount) || 0);
+  const numSetup = Math.max(0, Number(setupFee) || 0);
+  const walletCredit = Math.max(0, numTotal - numSetup);
+  const invalidSplit = numSetup > numTotal;
+
+  async function save(e) {
+    e.preventDefault();
+    if (invalidSplit) {
+      setErr('WhatsApp Setup Charge cannot exceed Total Onboarding Amount.');
+      return;
+    }
+    setBusy(true);
+    setErr('');
+    try {
+      const next = await api('/super/settings', {
+        method: 'PATCH',
+        body: {
+          onboarding_fee_enabled: enabled,
+          onboarding_total_amount: numTotal,
+          onboarding_setup_fee: numSetup,
+        },
+      });
+      onSaved(next);
+    } catch (e2) {
+      setErr(e2.message);
+    }
+    setBusy(false);
+  }
+
+  return (
+    <form className="panel" onSubmit={save}>
+      <div className="row-between" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h3 style={{ margin: 0 }}>Onboarding Payment &amp; Instant Wallet Split</h3>
+          <p className="muted" style={{ margin: '4px 0 0' }}>
+            Clients pay Total Onboarding Amount via Razorpay during self-onboarding. WhatsApp Setup Charges are retained and the remaining balance is credited hand-to-hand into their wallet upon activation.
+          </p>
+        </div>
+        <span className={`pill ${enabled && numTotal > 0 ? 'ok' : 'warn'}`}>
+          {enabled && numTotal > 0 ? `Active · ${fmtInr(numTotal)}` : 'Disabled (Free Activation)'}
+        </span>
+      </div>
+
+      <label className="check" style={{ marginBottom: 14 }}>
+        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+        <strong>Require Razorpay onboarding payment to activate new accounts (unpaid registrations stay Inactive)</strong>
+      </label>
+
+      <div className="form-grid">
+        <label>
+          Total Onboarding Amount (₹ via Razorpay) *
+          <input
+            type="number"
+            min={0}
+            step="1"
+            value={totalAmount}
+            onChange={(e) => setTotalAmount(e.target.value)}
+            required
+          />
+        </label>
+        <label>
+          WhatsApp Setup / Platform Charges (₹) *
+          <input
+            type="number"
+            min={0}
+            step="1"
+            value={setupFee}
+            onChange={(e) => setSetupFee(e.target.value)}
+            required
+          />
+        </label>
+      </div>
+
+      <div className="gst-box mt">
+        <div><span>Total Charged on Razorpay</span><strong>{fmtInr(numTotal)}</strong></div>
+        <div><span>WhatsApp Setup / Onboarding Charges</span><strong>{fmtInr(numSetup)}</strong></div>
+        <div className="gst-total">
+          <span>Auto-Credited to Client Wallet Balance</span>
+          <strong className={invalidSplit ? 'bad-text' : 'ok-txt'}>{fmtInr(walletCredit)}</strong>
+        </div>
+      </div>
+
+      {err && <div className="error mt">{err}</div>}
+      <div className="row-end mt">
+        <button className="btn primary" disabled={busy || invalidSplit}>
+          {busy ? 'Saving…' : 'Save Onboarding Charges'}
+        </button>
       </div>
     </form>
   );

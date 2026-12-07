@@ -2,6 +2,19 @@ import React, { useEffect, useState } from 'react';
 import { setToken } from './api.js';
 import { Icon } from './ui.jsx';
 
+const fmtInr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+function loadRazorpayScript() {
+  return new Promise((resolve) => {
+    if (window.Razorpay) return resolve(true);
+    const s = document.createElement('script');
+    s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    s.onload = () => resolve(true);
+    s.onerror = () => resolve(false);
+    document.body.appendChild(s);
+  });
+}
+
 const INDUSTRIES = [
   'E-Commerce & D2C Brands',
   'Education & Coaching Institutes',
@@ -23,12 +36,6 @@ const VOLUMES = [
   '2,00,000+ / month',
 ];
 
-const STEP_LABELS = [
-  { num: 1, title: 'Verify WhatsApp', sub: '6-digit OTP' },
-  { num: 2, title: 'Business Details', sub: 'Company & KYC' },
-  { num: 3, title: 'Account & Login', sub: 'Create & enter' },
-];
-
 export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
   const [cfg, setCfg] = useState({
     company_name: 'FSR WhatsApp Cloud',
@@ -37,6 +44,7 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
     display_phone: '',
     screen_success_title: 'Onboarding Complete!',
     screen_success_msg: 'Your WhatsApp Business workspace is active and ready to use.',
+    onboarding: { enabled: true, total_amount: 12000, setup_fee: 3500, wallet_credit: 8500, razorpay_enabled: false },
   });
   const [loadingCfg, setLoadingCfg] = useState(true);
 
@@ -70,6 +78,11 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
   const [showPass, setShowPass] = useState(false);
   const [notes, setNotes] = useState('');
 
+  // Step 4: Registered Inactive + Razorpay Payment
+  const [regInfo, setRegInfo] = useState(null); // { pay_token, ref, tenant_id, onboarding }
+  const [payLaterChosen, setPayLaterChosen] = useState(false);
+  const [payBusy, setPayBusy] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [info, setInfo] = useState('');
@@ -87,6 +100,20 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
     const t = setInterval(() => setCooldown((c) => (c > 1 ? c - 1 : 0)), 1000);
     return () => clearInterval(t);
   }, [cooldown]);
+
+  const payEnabled = !!(cfg.onboarding?.enabled && Number(cfg.onboarding?.total_amount) > 0);
+  const stepLabels = payEnabled
+    ? [
+        { num: 1, title: 'Verify WhatsApp', sub: '6-digit OTP' },
+        { num: 2, title: 'Business Details', sub: 'Company & KYC' },
+        { num: 3, title: 'Account Setup', sub: 'Login details' },
+        { num: 4, title: 'Pay & Activate', sub: 'Instant wallet' },
+      ]
+    : [
+        { num: 1, title: 'Verify WhatsApp', sub: '6-digit OTP' },
+        { num: 2, title: 'Business Details', sub: 'Company & KYC' },
+        { num: 3, title: 'Account & Login', sub: 'Create & enter' },
+      ];
 
   function cleanLocalDigits() {
     const cc = String(countryCode || '').replace(/\D+/g, '');
@@ -173,6 +200,23 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
     setStep(3);
   }
 
+  function enterDashboard(authPayload, extraMsg) {
+    try {
+      sessionStorage.setItem(
+        'fsr_welcome_banner',
+        JSON.stringify({
+          title: authPayload.screen_success_title || cfg.screen_success_title || 'Welcome to Your Workspace!',
+          msg: extraMsg || authPayload.screen_success_msg || cfg.screen_success_msg || '',
+          ref: authPayload.ref || '',
+          whatsapp_sent: !!authPayload.whatsapp_sent,
+          phone: formattedPhone,
+        })
+      );
+    } catch { /* ignore */ }
+    setToken(authPayload.token);
+    if (onDone) onDone(authPayload.user);
+  }
+
   async function handleCompleteOnboarding(e) {
     e.preventDefault();
     setErr('');
@@ -217,32 +261,92 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
         }),
       });
       const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || 'Could not complete onboarding.');
+      if (!r.ok) throw new Error(d.error || 'Could not complete registration.');
 
-      // Persist welcome confirmation banner for the newly logged-in dashboard
-      try {
-        sessionStorage.setItem(
-          'fsr_welcome_banner',
-          JSON.stringify({
-            title: d.screen_success_title || cfg.screen_success_title || 'Welcome to Your Workspace!',
-            msg: d.screen_success_msg || cfg.screen_success_msg || '',
-            ref: d.ref || '',
-            whatsapp_sent: !!d.whatsapp_sent,
-            phone: formattedPhone,
-          })
-        );
-      } catch { /* ignore */ }
-
-      // Instant auto-login straight into the client's brand-new Dashboard!
-      setToken(d.token);
-      if (onDone) onDone(d.user);
+      if (d.payment_required) {
+        // Account is registered as INACTIVE; move to Step 4 Razorpay Activation Payment!
+        setRegInfo(d);
+        setPayLaterChosen(false);
+        setStep(4);
+      } else {
+        // Free onboarding mode -> already active, auto-login immediately!
+        enterDashboard(d);
+      }
     } catch (e2) {
       setErr(e2.message);
     }
     setBusy(false);
   }
 
+  async function handleRazorpayPay() {
+    if (!regInfo?.pay_token) return;
+    setPayBusy(true);
+    setErr('');
+    try {
+      const ok = await loadRazorpayScript();
+      if (!ok) throw new Error('Could not load Razorpay Checkout script. Please check your internet connection.');
+
+      const ordRes = await fetch('/api/public/onboarding/payment/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pay_token: regInfo.pay_token }),
+      });
+      const order = await ordRes.json().catch(() => ({}));
+      if (!ordRes.ok) throw new Error(order.error || 'Could not create payment order.');
+
+      const rzp = new window.Razorpay({
+        key: order.key_id,
+        amount: order.amount,
+        currency: order.currency,
+        name: order.company_name || cfg.company_name,
+        description: `Onboarding (${fmtInr(order.setup_fee)} Setup + ${fmtInr(order.wallet_credit)} Wallet Credit)`,
+        order_id: order.order_id,
+        prefill: order.prefill || {},
+        theme: { color: '#6246e5' },
+        handler: async (response) => {
+          setPayBusy(true);
+          try {
+            const verRes = await fetch('/api/public/onboarding/payment/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                pay_token: regInfo.pay_token,
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              }),
+            });
+            const ver = await verRes.json().catch(() => ({}));
+            if (!verRes.ok) throw new Error(ver.error || 'Payment verification failed.');
+
+            const creditLine = `Payment of ${fmtInr(ver.total_amount)} received! Account activated & ${fmtInr(ver.wallet_credit)} credited to your wallet balance.`;
+            enterDashboard(ver, creditLine);
+          } catch (e3) {
+            setErr(e3.message);
+            setPayBusy(false);
+          }
+        },
+        modal: {
+          ondismiss: () => {
+            setPayBusy(false);
+            setErr('Payment was cancelled. Your account remains registered in Inactive status until payment is completed.');
+          },
+        },
+      });
+
+      rzp.on('payment.failed', (resp) => {
+        setErr(resp?.error?.description || 'Payment failed. Your account remains Inactive until payment succeeds.');
+        setPayBusy(false);
+      });
+      rzp.open();
+    } catch (e2) {
+      setErr(e2.message);
+      setPayBusy(false);
+    }
+  }
+
   const formattedPhone = verifiedPhone ? `+${verifiedPhone}` : (otpPhone ? `+${otpPhone}` : '');
+  const activeOb = regInfo?.onboarding || cfg.onboarding || { total_amount: 12000, setup_fee: 3500, wallet_credit: 8500 };
 
   return (
     <div className="ob-wrap">
@@ -276,13 +380,13 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
             </span>
             <h1>Create Your Dedicated Business Panel</h1>
             <p>
-              Verify your WhatsApp number via OTP, enter your business &amp; account details, and get instant access to your workspace.
+              Verify your WhatsApp number via OTP, share your business &amp; account details, and activate your workspace instantly.
             </p>
           </div>
 
-          {/* 3-Step Visual Stepper */}
-          <div className="ob-stepper three" role="list" aria-label="Onboarding steps">
-            {STEP_LABELS.map((s) => {
+          {/* Visual Stepper */}
+          <div className={`ob-stepper ${payEnabled ? '' : 'three'}`} role="list" aria-label="Onboarding steps">
+            {stepLabels.map((s) => {
               const done = step > s.num;
               const active = step === s.num;
               return (
@@ -515,11 +619,15 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                   </button>
                 </div>
               </form>
-            ) : (
+            ) : step === 3 ? (
               <form onSubmit={handleCompleteOnboarding} className="ob-form">
                 <div className="ob-card-head">
                   <h2>Step 3: Personal Details &amp; Account Login</h2>
-                  <p className="muted">Set your admin login credentials — you will be signed in to your workspace immediately after submitting.</p>
+                  <p className="muted">
+                    {payEnabled
+                      ? 'Set your admin login credentials — next you will complete activation payment to unlock your workspace.'
+                      : 'Set your admin login credentials — you will be signed in immediately after submitting.'}
+                  </p>
                 </div>
 
                 <div className="form-grid">
@@ -608,10 +716,117 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                   </button>
                   <button type="submit" className="btn primary" disabled={busy}>
                     <Icon name="check" size={16} />
-                    {busy ? 'Creating Workspace & Signing In…' : 'Complete Onboarding & Login →'}
+                    {busy
+                      ? 'Registering Workspace…'
+                      : payEnabled
+                        ? 'Register & Proceed to Payment →'
+                        : 'Complete Onboarding & Login →'}
                   </button>
                 </div>
               </form>
+            ) : (
+              /* Step 4: Razorpay Onboarding Activation Payment (or Inactive Registered state) */
+              <div className="ob-form">
+                <div className="ob-verified-bar" style={{ background: '#fffbeb', borderColor: 'rgba(184, 115, 12, 0.28)' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: '#92400e' }}>
+                    <Icon name="shield" size={14} /> Account Registered ({regInfo?.ref}) · Status: Inactive (Payment Pending)
+                  </span>
+                  <span className="pill warn">Inactive</span>
+                </div>
+
+                {payLaterChosen ? (
+                  <div className="ob-done">
+                    <div className="lp-success-ic" style={{ background: '#fef3c7', color: '#b45309' }}>
+                      <Icon name="shield" size={28} />
+                    </div>
+                    <h2>Account Registered (Inactive)</h2>
+                    <p className="ob-done-msg">
+                      Your workspace <strong>{businessName}</strong> ({email}) has been registered in <strong>Inactive</strong> status.
+                      Complete the onboarding payment of <strong>{fmtInr(activeOb.total_amount)}</strong> to immediately activate your panel and receive <strong>{fmtInr(activeOb.wallet_credit)}</strong> in your messaging wallet.
+                    </p>
+                    <div className="ob-ref-box">
+                      <span>Registration Ref</span>
+                      <strong>{regInfo?.ref}</strong>
+                    </div>
+                    <div className="row-gap" style={{ justifyContent: 'center', marginTop: 18, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={payBusy || !activeOb.razorpay_enabled}
+                        onClick={() => { setPayLaterChosen(false); handleRazorpayPay(); }}
+                      >
+                        <Icon name="wallet" size={16} /> Pay {fmtInr(activeOb.total_amount)} &amp; Activate Now
+                      </button>
+                      <button type="button" className="btn" onClick={onBackHome}>
+                        Back to Home
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="ob-card-head">
+                      <h2>Step 4: Complete Activation Payment</h2>
+                      <p className="muted">
+                        Pay once via Razorpay to activate <strong>{businessName}</strong> instantly — your wallet balance is credited hand-to-hand!
+                      </p>
+                    </div>
+
+                    <div className="gst-box">
+                      <div>
+                        <span>WhatsApp Business Setup &amp; Onboarding Charges</span>
+                        <strong>{fmtInr(activeOb.setup_fee)}</strong>
+                      </div>
+                      <div>
+                        <span>Instant Messaging Wallet Balance Credit</span>
+                        <strong className="ok-txt">+{fmtInr(activeOb.wallet_credit)}</strong>
+                      </div>
+                      <div className="gst-total">
+                        <span>Total Payable Now</span>
+                        <strong>{fmtInr(activeOb.total_amount)}</strong>
+                      </div>
+                    </div>
+
+                    <div className="ob-hint">
+                      <Icon name="spark" size={15} />
+                      <span>
+                        As soon as payment completes, your workspace turns <strong>Active</strong>,{' '}
+                        <strong>{fmtInr(activeOb.wallet_credit)}</strong> is added to your wallet immediately, and you are signed straight into your dashboard!
+                      </span>
+                    </div>
+
+                    {!activeOb.razorpay_enabled && (
+                      <div className="error">
+                        Online Razorpay checkout is not configured yet in Super Admin → Payment, Rates &amp; GST. Your account is saved as Inactive — contact support to activate.
+                      </div>
+                    )}
+
+                    {err && <div className="error">{err}</div>}
+
+                    <button
+                      type="button"
+                      className="btn primary ob-primary-btn"
+                      disabled={payBusy || !activeOb.razorpay_enabled}
+                      onClick={handleRazorpayPay}
+                    >
+                      <Icon name="wallet" size={16} />
+                      {payBusy
+                        ? 'Opening Razorpay Checkout…'
+                        : `Pay ${fmtInr(activeOb.total_amount)} & Activate Account Now`}
+                    </button>
+
+                    <div style={{ textAlign: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn-link"
+                        disabled={payBusy}
+                        onClick={() => setPayLaterChosen(true)}
+                      >
+                        Skip payment for now (keep account registered as Inactive)
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             )}
           </div>
         </div>

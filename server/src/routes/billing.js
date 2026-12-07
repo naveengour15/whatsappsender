@@ -7,6 +7,7 @@ const pool = require('../db');
 const { requireAuth, requireTenant, requireAdmin } = require('../lib/auth');
 const { invalidateTenantCache, getTenantWithPlan } = require('../lib/tenant');
 const { getPlatformSettings, getRazorpayConfig, getTenantRates, creditWallet, calcGst } = require('../lib/wallet');
+const { verifyCheckoutSignature, fetchAndVerifyRazorpayPayment, settlePaymentRecord } = require('../lib/razorpayVerify');
 const { getCompanyProfile, updateCompanyProfile, saveProfileDocument, deleteProfileDocument } = require('../lib/profile');
 
 const router = express.Router();
@@ -162,7 +163,7 @@ router.post('/wallet/razorpay/order', requireAdmin, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-// 0c. Verify Razorpay Wallet Recharge & Credit Exact Base Amount to Wallet
+// 0c. Verify Razorpay Wallet Recharge (HMAC + Live Gateway API Check) & Credit Exact Base Amount
 router.post('/wallet/razorpay/verify', requireAdmin, async (req, res, next) => {
   try {
     const rzp = await getRazorpayConfig();
@@ -172,15 +173,13 @@ router.post('/wallet/razorpay/verify', requireAdmin, async (req, res, next) => {
       return res.status(400).json({ error: 'Missing payment verification details.' });
     }
 
-    const expected = crypto
-      .createHmac('sha256', rzp.key_secret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-
-    const a = Buffer.from(expected);
-    const b = Buffer.from(String(razorpay_signature));
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      await pool.query(`UPDATE payments SET status='failed' WHERE razorpay_order_id=? AND tenant_id=?`, [razorpay_order_id, req.tenantId]);
+    if (!verifyCheckoutSignature({
+      orderId: razorpay_order_id,
+      paymentId: razorpay_payment_id,
+      signature: razorpay_signature,
+      keySecret: rzp.key_secret,
+    })) {
+      await pool.query(`UPDATE payments SET status='failed' WHERE razorpay_order_id=? AND tenant_id=? AND status='created'`, [razorpay_order_id, req.tenantId]);
       return res.status(400).json({ error: 'Payment signature verification failed.' });
     }
 
@@ -190,25 +189,24 @@ router.post('/wallet/razorpay/verify', requireAdmin, async (req, res, next) => {
     );
     if (!pay) return res.status(404).json({ error: 'Wallet order not found.' });
 
-    let newBalance = null;
     if (pay.status !== 'paid') {
-      await pool.query(
-        `UPDATE payments SET status='paid', razorpay_payment_id=?, paid_at=NOW() WHERE id=?`,
-        [razorpay_payment_id, pay.id]
-      );
-      const cred = await creditWallet(req.tenantId, {
-        amount: Number(pay.base_amount),
-        type: 'credit',
-        category: 'RECHARGE',
-        refType: 'payment',
-        refId: String(pay.id),
-        note: `Wallet Recharge (#INV-${String(pay.id).padStart(4, '0')} · Razorpay)`,
-        io: req.app.get('io'),
-      });
-      newBalance = cred.balance;
+      try {
+        await fetchAndVerifyRazorpayPayment(rzp, {
+          orderId: razorpay_order_id,
+          paymentId: razorpay_payment_id,
+          expectedAmountInr: Number(pay.total_amount || pay.amount || 0),
+        });
+      } catch (gwErr) {
+        return res.status(400).json({ error: gwErr.message });
+      }
     }
 
-    res.json({ ok: true, wallet_balance: newBalance, credited: Number(pay.base_amount) });
+    const settled = await settlePaymentRecord(pay, razorpay_payment_id, {
+      io: req.app.get('io'),
+      source: 'verify',
+    });
+
+    res.json({ ok: true, wallet_balance: settled.wallet_balance, credited: Number(pay.base_amount) });
   } catch (e) { next(e); }
 });
 

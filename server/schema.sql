@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   name VARCHAR(120) NOT NULL,
   slug VARCHAR(80) NOT NULL UNIQUE,
   plan_id INT NULL,
-  status ENUM('active','trial','suspended') NOT NULL DEFAULT 'active',
+  status ENUM('active','trial','inactive','suspended') NOT NULL DEFAULT 'active',
   expires_at DATETIME NULL,
   wallet_balance DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   contact_full_name VARCHAR(120) NULL,
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS tenants (
 CREATE TABLE IF NOT EXISTS payments (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   tenant_id INT NOT NULL,
-  purpose ENUM('wallet','plan') NOT NULL DEFAULT 'wallet',
+  purpose ENUM('wallet','plan','onboarding') NOT NULL DEFAULT 'wallet',
   plan_id INT NULL,
   plan_name VARCHAR(80) NULL,
   base_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,

@@ -162,7 +162,9 @@ const mysql = require('mysql2/promise');
   await addCol('tenants', 'rate_authentication', 'DECIMAL(10,4) NULL');
   await addCol('tenants', 'rate_service', 'DECIMAL(10,4) NULL');
 
-  await addCol('payments', 'purpose', "ENUM('wallet','plan') NOT NULL DEFAULT 'wallet'");
+  await addCol('payments', 'purpose', "ENUM('wallet','plan','onboarding') NOT NULL DEFAULT 'wallet'");
+  await conn.query("ALTER TABLE tenants MODIFY COLUMN status ENUM('active','trial','inactive','suspended') NOT NULL DEFAULT 'active'");
+  await conn.query("ALTER TABLE payments MODIFY COLUMN purpose ENUM('wallet','plan','onboarding') NOT NULL DEFAULT 'wallet'");
   await addCol('payments', 'base_amount', 'DECIMAL(12,2) NOT NULL DEFAULT 0.00');
   await addCol('payments', 'gst_percent', 'DECIMAL(5,2) NOT NULL DEFAULT 0.00');
   await addCol('payments', 'gst_amount', 'DECIMAL(12,2) NOT NULL DEFAULT 0.00');
@@ -207,6 +209,9 @@ const mysql = require('mysql2/promise');
     ['meta_rate_utility', '0.12'],
     ['meta_rate_authentication', '0.12'],
     ['meta_rate_service', '0.00'],
+    ['onboarding_fee_enabled', '1'],
+    ['onboarding_total_amount', '12000'],
+    ['onboarding_setup_fee', '3500'],
   ];
   for (const [k, v] of defaults) {
     await conn.query('INSERT IGNORE INTO platform_settings (k, v) VALUES (?, ?)', [k, v]);

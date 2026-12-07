@@ -30,6 +30,7 @@ io.on('connection', (socket) => {
 });
 
 app.use(cors());
+app.use('/webhook/razorpay', require('./routes/razorpayWebhook')); // raw body required before json parser
 app.use('/webhook', require('./routes/webhook')); // raw body required before json parser
 app.use(express.json());
 app.use('/api/auth', require('./routes/auth'));

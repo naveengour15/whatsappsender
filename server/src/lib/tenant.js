@@ -65,6 +65,13 @@ async function getTenantWithPlan(tenantId) {
 
 function checkTenantAccess(tenant) {
   if (!tenant) return { ok: false, code: 'TENANT_NOT_FOUND', error: 'Workspace not found.' };
+  if (tenant.status === 'inactive') {
+    return {
+      ok: false,
+      code: 'TENANT_INACTIVE',
+      error: 'Your account is currently inactive (onboarding payment pending). Please complete your onboarding payment or contact administrator.',
+    };
+  }
   if (tenant.status === 'suspended') {
     return { ok: false, code: 'TENANT_SUSPENDED', error: 'Your workspace is suspended. Please contact support.' };
   }

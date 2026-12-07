@@ -47,12 +47,25 @@ function printGstInvoice(inv, tenant, platform) {
     <table>
       <thead><tr><th>Description</th><th class="r">Wallet Credit</th><th class="r">GST (${inv.gst_percent}%)</th><th class="r">Total</th></tr></thead>
       <tbody>
+        ${inv.purpose === 'onboarding' ? `
+        <tr>
+          <td>Prepaid WhatsApp Message Wallet Recharge (Onboarding)</td>
+          <td class="r">${fmtInr(inv.base_amount)}</td>
+          <td class="r">${fmtInr(0)}</td>
+          <td class="r"><strong>${fmtInr(inv.base_amount)}</strong></td>
+        </tr>
+        <tr>
+          <td>WhatsApp Business API Setup &amp; Platform Charges</td>
+          <td class="r">${fmtInr(Math.max(0, Number(inv.total_amount) - Number(inv.base_amount)))}</td>
+          <td class="r">${fmtInr(0)}</td>
+          <td class="r"><strong>${fmtInr(Math.max(0, Number(inv.total_amount) - Number(inv.base_amount)))}</strong></td>
+        </tr>` : `
         <tr>
           <td>${inv.purpose === 'wallet' ? 'Prepaid WhatsApp Message Wallet Recharge' : `${inv.plan_name || 'Subscription'} Plan`}</td>
           <td class="r">${fmtInr(inv.base_amount)}</td>
           <td class="r">${fmtInr(inv.gst_amount)}</td>
           <td class="r"><strong>${fmtInr(inv.total_amount)}</strong></td>
-        </tr>
+        </tr>`}
       </tbody>
     </table>
     <div class="summary">
@@ -336,21 +349,33 @@ export default function Wallet({ me, isAdmin, socket, onBalanceChange, onOpenSet
           <table>
             <thead><tr><th>Invoice #</th><th>Date</th><th>Wallet Credit</th><th>GST</th><th>Total Paid</th><th>Method</th><th className="acts">Tax Invoice</th></tr></thead>
             <tbody>
-              {data.invoices.map((inv) => (
+              {data.invoices.map((inv) => {
+                const isOb = inv.purpose === 'onboarding';
+                const setupAmt = isOb ? Math.max(0, Number(inv.total_amount || 0) - Number(inv.base_amount || 0)) : 0;
+                return (
                 <tr key={inv.id}>
-                  <td><strong>#INV-{String(inv.id).padStart(4, '0')}</strong></td>
+                  <td>
+                    <strong>#INV-{String(inv.id).padStart(4, '0')}</strong>
+                    {isOb && <small className="muted block">Onboarding Recharge</small>}
+                  </td>
                   <td className="muted">{fmtDate(inv.paid_at || inv.created_at)}</td>
-                  <td><strong>{fmtInr(inv.base_amount)}</strong></td>
-                  <td className="muted">{fmtInr(inv.gst_amount)} ({inv.gst_percent}%)</td>
+                  <td>
+                    <strong className="ok-txt">{fmtInr(inv.base_amount)}</strong>
+                    {isOb && <small className="muted block">Credited to wallet</small>}
+                  </td>
+                  <td className="muted">
+                    {isOb ? `Setup: ${fmtInr(setupAmt)}` : `${fmtInr(inv.gst_amount)} (${inv.gst_percent}%)`}
+                  </td>
                   <td><strong>{fmtInr(inv.total_amount)}</strong></td>
                   <td><span className={`pill ${inv.method === 'razorpay' ? 'ok' : 'warn'}`}>{inv.method === 'razorpay' ? 'Razorpay' : 'Manual'}</span></td>
                   <td className="acts">
                     <button className="btn small" onClick={() => printGstInvoice(inv, { name: me.tenant?.name, gstin: data.gstin }, data.platform)}>
-                      <Icon name="file" size={13} /> Print GST Invoice
+                      <Icon name="file" size={13} /> Print Invoice
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

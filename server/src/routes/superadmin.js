@@ -290,7 +290,7 @@ router.post('/tenants', async (req, res, next) => {
     if (dup) return res.status(409).json({ error: 'This owner email is already registered.' });
 
     const slug = await uniqueSlug(company_name);
-    const cleanStatus = ['active', 'trial', 'suspended'].includes(status) ? status : 'active';
+    const cleanStatus = ['active', 'trial', 'inactive', 'suspended'].includes(status) ? status : 'active';
     const expDate = expires_at ? new Date(expires_at) : null;
     const optNum = (v) => (v === '' || v === null || v === undefined ? null : Math.max(1, Number(v)));
 
@@ -343,7 +343,7 @@ router.patch('/tenants/:id', async (req, res, next) => {
       if (brand_name === undefined) { sets.push('brand_name=?'); vals.push(cleanName); }
     }
     if (plan_id !== undefined) { sets.push('plan_id=?'); vals.push(plan_id ? Number(plan_id) : null); }
-    if (status && ['active', 'trial', 'suspended'].includes(status)) { sets.push('status=?'); vals.push(status); }
+    if (status && ['active', 'trial', 'inactive', 'suspended'].includes(status)) { sets.push('status=?'); vals.push(status); }
     if (expires_at !== undefined) { sets.push('expires_at=?'); vals.push(expires_at ? new Date(expires_at) : null); }
     if (notes !== undefined) { sets.push('notes=?'); vals.push(notes ? String(notes).trim() : null); }
     if (gstin !== undefined) { sets.push('gstin=?'); vals.push(gstin ? String(gstin).trim().toUpperCase().slice(0, 30) : null); }
@@ -949,6 +949,89 @@ router.get('/payments', async (req, res, next) => {
         gst_amount: Number(r.gst_amount || 0),
         total_amount: Number(r.total_amount || r.amount || 0),
       })),
+    });
+  } catch (e) { next(e); }
+});
+
+// 9b. Super Admin: Dedicated WhatsApp Setup / Platform Charges Ledger
+router.get('/setup-charges', async (req, res, next) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const where = ["p.purpose='onboarding'", "p.status='paid'"];
+    const args = [];
+    if (q) {
+      const like = `%${q}%`;
+      where.push(
+        '(t.name LIKE ? OR t.business_name LIKE ? OR t.contact_full_name LIKE ? OR t.contact_mobile LIKE ? OR t.contact_email LIKE ? OR t.gstin LIKE ? OR p.razorpay_payment_id LIKE ?)'
+      );
+      args.push(like, like, like, like, like, like, like);
+    }
+
+    const [rows] = await pool.query(
+      `SELECT
+        p.id, p.tenant_id, p.base_amount, p.total_amount, p.amount, p.method, p.status,
+        p.razorpay_order_id, p.razorpay_payment_id, p.notes, p.paid_at, p.created_at,
+        t.name AS tenant_name, t.business_name, t.status AS tenant_status, t.wallet_balance,
+        t.contact_full_name, t.contact_mobile, t.contact_email,
+        t.gstin, t.pan_number, t.business_address, t.website,
+        (SELECT u.name FROM users u WHERE u.tenant_id=t.id AND u.role='admin' ORDER BY u.id ASC LIMIT 1) AS owner_name,
+        (SELECT u.email FROM users u WHERE u.tenant_id=t.id AND u.role='admin' ORDER BY u.id ASC LIMIT 1) AS owner_email
+       FROM payments p
+       LEFT JOIN tenants t ON t.id = p.tenant_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY p.id DESC LIMIT 300`,
+      args
+    );
+
+    const [[agg]] = await pool.query(
+      `SELECT
+        COUNT(*) AS total_clients,
+        COALESCE(SUM(CASE WHEN total_amount > 0 THEN total_amount ELSE amount END), 0) AS total_gross,
+        COALESCE(SUM(base_amount), 0) AS total_wallet_credited,
+        COALESCE(SUM(GREATEST(0, (CASE WHEN total_amount > 0 THEN total_amount ELSE amount END) - base_amount)), 0) AS total_setup_charges,
+        COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+          THEN GREATEST(0, (CASE WHEN total_amount > 0 THEN total_amount ELSE amount END) - base_amount) ELSE 0 END), 0) AS month_setup_charges,
+        COALESCE(SUM(CASE WHEN COALESCE(paid_at, created_at) >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN 1 ELSE 0 END), 0) AS month_clients
+       FROM payments
+       WHERE purpose='onboarding' AND status='paid'`
+    );
+
+    res.json({
+      totals: {
+        total_setup_charges: Number(Number(agg.total_setup_charges || 0).toFixed(2)),
+        month_setup_charges: Number(Number(agg.month_setup_charges || 0).toFixed(2)),
+        total_gross: Number(Number(agg.total_gross || 0).toFixed(2)),
+        total_wallet_credited: Number(Number(agg.total_wallet_credited || 0).toFixed(2)),
+        total_clients: Number(agg.total_clients || 0),
+        month_clients: Number(agg.month_clients || 0),
+      },
+      records: rows.map((r) => {
+        const totalPaid = Number(r.total_amount || r.amount || 0);
+        const walletCredited = Number(r.base_amount || 0);
+        const setupCharge = Number(Math.max(0, totalPaid - walletCredited).toFixed(2));
+        return {
+          id: r.id,
+          tenant_id: r.tenant_id,
+          invoice_no: `INV-${String(r.id).padStart(4, '0')}`,
+          business_name: r.business_name || r.tenant_name || `Workspace #${r.tenant_id}`,
+          owner_name: r.contact_full_name || r.owner_name || '—',
+          phone: r.contact_mobile || '—',
+          email: r.contact_email || r.owner_email || '—',
+          gstin: r.gstin || '',
+          pan_number: r.pan_number || '',
+          business_address: r.business_address || '',
+          tenant_status: r.tenant_status || 'active',
+          wallet_balance: Number(r.wallet_balance || 0),
+          total_paid: totalPaid,
+          wallet_credited: walletCredited,
+          setup_charge: setupCharge,
+          method: r.method || 'razorpay',
+          razorpay_payment_id: r.razorpay_payment_id || '',
+          razorpay_order_id: r.razorpay_order_id || '',
+          notes: r.notes || '',
+          paid_at: r.paid_at || r.created_at,
+        };
+      }),
     });
   } catch (e) { next(e); }
 });

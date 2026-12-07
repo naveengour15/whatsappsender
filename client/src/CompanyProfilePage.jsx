@@ -905,16 +905,28 @@ function WalletSection({ tenantId, tenantName, gstPercent, walletData, txFilter,
         <table>
           <thead><tr><th>Invoice</th><th>Method</th><th>Wallet Credit</th><th>GST</th><th>Total Paid</th><th>Date / Ref</th></tr></thead>
           <tbody>
-            {(walletData?.invoices || []).map((inv) => (
+            {(walletData?.invoices || []).map((inv) => {
+              const isOb = inv.purpose === 'onboarding';
+              const setupAmt = isOb ? Math.max(0, Number(inv.total_amount || 0) - Number(inv.base_amount || 0)) : 0;
+              return (
               <tr key={inv.id}>
-                <td><strong>#INV-{String(inv.id).padStart(4, '0')}</strong></td>
+                <td>
+                  <strong>#INV-{String(inv.id).padStart(4, '0')}</strong>
+                  {isOb && <small className="muted block">Onboarding Recharge</small>}
+                </td>
                 <td><span className={`pill ${inv.method === 'razorpay' ? 'ok' : 'warn'}`}>{inv.method === 'razorpay' ? 'Razorpay' : 'Manual'}</span></td>
-                <td><strong className="ok-txt">{fmtInr(inv.base_amount)}</strong></td>
-                <td className="muted">{fmtInr(inv.gst_amount)} ({inv.gst_percent}%)</td>
+                <td>
+                  <strong className="ok-txt">{fmtInr(inv.base_amount)}</strong>
+                  {isOb && <small className="muted block">Added to wallet</small>}
+                </td>
+                <td className="muted">
+                  {isOb ? `Setup: ${fmtInr(setupAmt)}` : `${fmtInr(inv.gst_amount)} (${inv.gst_percent}%)`}
+                </td>
                 <td><strong>{fmtInr(inv.total_amount)}</strong></td>
-                <td className="muted">{fmtDate(inv.paid_at || inv.created_at)}<small>{inv.razorpay_payment_id || inv.notes || ''}</small></td>
+                <td className="muted">{fmtDate(inv.paid_at || inv.created_at)}<small className="block">{inv.razorpay_payment_id || inv.notes || ''}</small></td>
               </tr>
-            ))}
+              );
+            })}
             {!(walletData?.invoices?.length) && <tr><td colSpan="6" className="empty">No wallet recharges yet.</td></tr>}
           </tbody>
         </table>
@@ -1092,6 +1104,7 @@ function AccountSecuritySection({ tenantId, tenant, profile, users, onSaved, onE
           <label>Workspace Status
             <select value={f.status} onChange={set('status')}>
               <option value="active">Active</option>
+              <option value="inactive">Inactive (Unpaid)</option>
               <option value="trial">Trial</option>
               <option value="suspended">Suspended</option>
             </select>
