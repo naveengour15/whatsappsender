@@ -472,7 +472,11 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                         Code
                         <input
                           value={countryCode}
-                          onChange={(e) => setCountryCode(e.target.value.replace(/\D+/g, '').slice(0, 4))}
+                          onChange={(e) => {
+                            const nextCc = e.target.value.replace(/\D+/g, '').slice(0, 4);
+                            setCountryCode(nextCc);
+                            if (nextCc === '91') setMobile((m) => m.replace(/\D+/g, '').slice(0, 10));
+                          }}
                           placeholder="91"
                           required
                         />
@@ -481,8 +485,13 @@ export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
                         WhatsApp Mobile Number *
                         <input
                           type="tel"
+                          inputMode="numeric"
+                          maxLength={countryCode === '91' ? 10 : 13}
                           value={mobile}
-                          onChange={(e) => setMobile(e.target.value.replace(/[^\d\s-]/g, '').slice(0, 16))}
+                          onChange={(e) => {
+                            const maxLen = countryCode === '91' ? 10 : 13;
+                            setMobile(e.target.value.replace(/\D+/g, '').slice(0, maxLen));
+                          }}
                           placeholder="9876543210"
                           autoFocus
                           required

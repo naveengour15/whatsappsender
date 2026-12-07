@@ -1316,7 +1316,7 @@ function OnboardingChargeSettings({ settings, onSaved }) {
           <input
             type="number"
             min={0}
-            step="1"
+            step="0.01"
             value={totalAmount}
             onChange={(e) => setTotalAmount(e.target.value)}
             required
@@ -1327,7 +1327,7 @@ function OnboardingChargeSettings({ settings, onSaved }) {
           <input
             type="number"
             min={0}
-            step="1"
+            step="0.01"
             value={setupFee}
             onChange={(e) => setSetupFee(e.target.value)}
             required
