@@ -3,28 +3,21 @@ const crypto = require('crypto');
 const pool = require('../db');
 const { ensureConversation, publishMessage, preview } = require('../lib/conversations');
 const { refundFailedWamid } = require('../lib/wallet');
+const { verifyHandshakeToken, verifyWebhookSignature } = require('../lib/webhookConfig');
 
 const router = express.Router();
 
-// Meta verification handshake
-router.get('/', (req, res) => {
+// Meta verification handshake (supports both /webhook and /webhook/:tenantId)
+async function handleHandshake(req, res) {
   const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;
-  if (mode === 'subscribe' && token && token === process.env.WEBHOOK_VERIFY_TOKEN) {
+  const tenantId = req.params.tenantId ? Number(req.params.tenantId) : null;
+  if (mode === 'subscribe' && token && (await verifyHandshakeToken(token, tenantId))) {
     return res.status(200).send(challenge);
   }
   res.sendStatus(403);
-});
-
-function signatureOk(raw, header) {
-  const secrets = (process.env.META_APP_SECRET || '').split(',').map((s) => s.trim()).filter(Boolean);
-  if (!secrets.length) return true;
-  if (!header) return false;
-  return secrets.some((s) => {
-    const expected = Buffer.from('sha256=' + crypto.createHmac('sha256', s).update(raw).digest('hex'));
-    const got = Buffer.from(header);
-    return expected.length === got.length && crypto.timingSafeEqual(expected, got);
-  });
 }
+router.get('/', handleHandshake);
+router.get('/:tenantId', handleHandshake);
 
 async function log(tenantId, kind, ok, note, payload) {
   try {
@@ -187,23 +180,27 @@ async function processPayload(body, io) {
   return { msgs, stats, unknown, tenantId: lastTenantId };
 }
 
-router.post('/', express.raw({ type: '*/*', limit: '5mb' }), async (req, res) => {
+async function handleWebhookPost(req, res) {
   const raw = req.body;
-  if (!Buffer.isBuffer(raw) || !signatureOk(raw, req.headers['x-hub-signature-256'])) {
-    await log(null, 'rejected', false, 'Signature mismatch (check META_APP_SECRET)', null);
+  const tenantId = req.params.tenantId ? Number(req.params.tenantId) : null;
+  if (!Buffer.isBuffer(raw) || !(await verifyWebhookSignature(raw, req.headers['x-hub-signature-256'], tenantId))) {
+    await log(tenantId, 'rejected', false, 'Signature mismatch (check Meta App Secret in Webhook Setup)', null);
     return res.sendStatus(401);
   }
   res.sendStatus(200);
   let body;
-  try { body = JSON.parse(raw.toString('utf8')); } catch { return log(null, 'error', false, 'Invalid JSON', null); }
+  try { body = JSON.parse(raw.toString('utf8')); } catch { return log(tenantId, 'error', false, 'Invalid JSON', null); }
   try {
     const r = await processPayload(body, req.app.get('io'));
     const note = `${r.msgs} msg, ${r.stats} status${r.unknown ? `, ${r.unknown} unknown number` : ''}`;
-    await log(r.tenantId, 'event', !r.unknown, note, raw.toString('utf8'));
+    await log(r.tenantId || tenantId, 'event', !r.unknown, note, raw.toString('utf8'));
   } catch (e) {
     console.error('webhook error', e);
-    await log(null, 'error', false, e.message, raw.toString('utf8'));
+    await log(tenantId, 'error', false, e.message, raw.toString('utf8'));
   }
-});
+}
+
+router.post('/', express.raw({ type: '*/*', limit: '5mb' }), handleWebhookPost);
+router.post('/:tenantId', express.raw({ type: '*/*', limit: '5mb' }), handleWebhookPost);
 
 module.exports = router;

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api.js';
 import { Avatar, Icon } from './ui.jsx';
 import Templates from './Templates.jsx';
+import WebhookSetupCard from './WebhookSetupCard.jsx';
 
 const fmtInr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fmtDate = (d) => (d ? new Date(d).toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
@@ -545,23 +546,13 @@ function NumbersSection({ tenantId, numbers, verifyToken, onReload, onNotice }) 
           </button>
         </div>
 
-        <div className="gst-box mt">
-          <div className="row-between">
-            <span>Webhook Callback URL</span>
-            <span className="row-gap">
-              <code>{webhookUrl}</code>
-              <button type="button" className="icon-btn" onClick={() => copyTxt(webhookUrl)}><Icon name="copy" size={14} /></button>
-            </span>
-          </div>
-          {verifyToken && (
-            <div className="row-between">
-              <span>Webhook Verify Token</span>
-              <span className="row-gap">
-                <code>{verifyToken}</code>
-                <button type="button" className="icon-btn" onClick={() => copyTxt(verifyToken)}><Icon name="copy" size={14} /></button>
-              </span>
-            </div>
-          )}
+        <div className="mt">
+          <WebhookSetupCard
+            endpoint={`/super/tenants/${tenantId}/webhook-config`}
+            title="Client Meta Webhook Setup"
+            subtitle="Configure Callback URL, Verify Token, and Meta App Secret (Signature Verification) for this client workspace."
+            onSaved={() => { onReload(); onNotice(true, 'Client Meta Webhook settings updated!'); }}
+          />
         </div>
 
         {showAdd && (

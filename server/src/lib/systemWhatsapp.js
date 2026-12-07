@@ -56,10 +56,11 @@ async function getSystemWaConfig(includeSecret = false) {
     verified_name,
     token_set: !!token,
     token_masked: maskToken(token),
-    // Step 1: OTP Template config (defaults to user's `otp` · `en_US`)
+    // Step 1: OTP Template config (auto-handled by backend; defaults to `otp` · `en_US`)
     otp_template: String(map.sys_wa_otp_template || 'otp').trim(),
     otp_language: String(map.sys_wa_otp_language || 'en_US').trim(),
-    otp_has_button: map.sys_wa_otp_has_button === undefined ? true : map.sys_wa_otp_has_button !== '0',
+    otp_purpose: String(map.sys_wa_otp_purpose || 'Onboarding').trim(),
+    otp_has_button: map.sys_wa_otp_has_button === undefined ? false : map.sys_wa_otp_has_button !== '0',
     // Step 1b: Optional WhatsApp message right after OTP Verified
     verified_send_enabled: map.sys_wa_verified_send_enabled === '1',
     verified_mode: map.sys_wa_verified_mode === 'template' ? 'template' : 'text',
@@ -98,6 +99,7 @@ async function updateSystemWaConfig(body = {}) {
     verified_name: 'sys_wa_verified_name',
     otp_template: 'sys_wa_otp_template',
     otp_language: 'sys_wa_otp_language',
+    otp_purpose: 'sys_wa_otp_purpose',
     verified_mode: 'sys_wa_verified_mode',
     verified_template: 'sys_wa_verified_template',
     verified_language: 'sys_wa_verified_language',
@@ -138,6 +140,7 @@ async function updateSystemWaConfig(body = {}) {
   if (body.access_token !== undefined && String(body.access_token).trim() !== '') {
     await setSetting('sys_wa_access_token_enc', encrypt(String(body.access_token).trim()));
   }
+  otpMetaCache.clear();
   return getSystemWaConfig(false);
 }
 
@@ -196,8 +199,29 @@ async function fetchSystemTemplates(override = {}) {
     });
 }
 
-// Send 6-digit OTP using Super Admin's System WhatsApp number & configured `otp` template
-async function sendSystemOtp(phone, code) {
+const otpMetaCache = new Map();
+
+async function detectOtpTemplateShape(cfg, tplName, lang) {
+  if (!cfg.waba_id || !cfg.token) return null;
+  const key = `${cfg.waba_id}:${tplName}:${lang}`;
+  const cached = otpMetaCache.get(key);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.meta;
+  try {
+    const list = await fetchSystemTemplates({ waba_id: cfg.waba_id, access_token: cfg.token });
+    const found = list.find((t) => t.name === tplName && t.language === lang)
+      || list.find((t) => t.name === tplName);
+    if (found) {
+      const meta = { var_count: Number(found.var_count || 1), has_otp_button: !!found.has_otp_button };
+      otpMetaCache.set(key, { at: Date.now(), meta });
+      return meta;
+    }
+  } catch { /* fallback to smart candidates */ }
+  return null;
+}
+
+// Send dynamic 6-digit OTP using Super Admin's System WhatsApp number & `otp` template
+// Automatically inspects Meta template params (e.g. {{1}}=OTP, {{2}}=Onboarding/Login) + smart #132000 fallback
+async function sendSystemOtp(phone, code, purposeOverride) {
   const cfg = await getSystemWaConfig(true);
   if (!cfg.configured || !cfg.token || !cfg.phone_number_id) {
     throw new Error('System WhatsApp number is not configured yet in Super Admin.');
@@ -205,9 +229,17 @@ async function sendSystemOtp(phone, code) {
   const tplName = cfg.otp_template || 'otp';
   const lang = cfg.otp_language || 'en_US';
   const strCode = String(code);
+  const purpose = String(purposeOverride || cfg.otp_purpose || 'Onboarding').trim() || 'Onboarding';
 
-  const buildPayload = (withBtn) => {
-    const components = [{ type: 'body', parameters: [{ type: 'text', text: strCode }] }];
+  const detected = await detectOtpTemplateShape(cfg, tplName, lang);
+
+  const buildPayload = (varCount, withBtn) => {
+    const bodyValues = [strCode];
+    if (varCount >= 2) bodyValues.push(purpose);
+    if (varCount >= 3) bodyValues.push(cfg.company_name || 'FSR WhatsApp');
+    const components = [
+      { type: 'body', parameters: bodyValues.map((v) => ({ type: 'text', text: String(v) })) },
+    ];
     if (withBtn) {
       components.push({
         type: 'button',
@@ -223,16 +255,43 @@ async function sendSystemOtp(phone, code) {
     };
   };
 
-  try {
-    return await rawSend(cfg.token, cfg.phone_number_id, buildPayload(cfg.otp_has_button));
-  } catch (firstErr) {
-    // Smart auto-fallback: if button param mismatch occurs, retry the alternate shape automatically!
-    const msg = String(firstErr.message || '').toLowerCase();
-    if (msg.includes('button') || msg.includes('parameter') || msg.includes('component')) {
-      return rawSend(cfg.token, cfg.phone_number_id, buildPayload(!cfg.otp_has_button));
+  // Build ordered unique candidate shapes (detected Meta shape first, then 2-var & 1-var fallbacks)
+  const rawCandidates = [
+    ...(detected ? [[detected.var_count || 2, detected.has_otp_button]] : []),
+    [2, false],
+    [2, true],
+    [1, true],
+    [1, false],
+  ];
+  const seen = new Set();
+  const candidates = rawCandidates.filter(([vc, wb]) => {
+    const k = `${vc}:${wb ? 1 : 0}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const [vc, wb] = candidates[i];
+    try {
+      const res = await rawSend(cfg.token, cfg.phone_number_id, buildPayload(vc, wb));
+      // Remember the working shape so subsequent OTPs succeed on the very 1st call!
+      if (cfg.waba_id) {
+        otpMetaCache.set(`${cfg.waba_id}:${tplName}:${lang}`, {
+          at: Date.now(),
+          meta: { var_count: vc, has_otp_button: wb },
+        });
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err.message || '').toLowerCase();
+      const isParamMismatch = msg.includes('132000') || msg.includes('parameter') || msg.includes('component') || msg.includes('button');
+      if (!isParamMismatch) throw err;
     }
-    throw firstErr;
   }
+  throw lastErr || new Error('Could not send WhatsApp OTP.');
 }
 
 function interpolateText(tpl, ctx = {}) {

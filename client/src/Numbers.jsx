@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from './api.js';
 import { Icon, RingGauge } from './ui.jsx';
+import WebhookSetupCard from './WebhookSetupCard.jsx';
 
 const empty = { label: '', phone_number_id: '', waba_id: '', access_token: '', pin: '' };
 
@@ -149,7 +150,7 @@ export default function Numbers({ numbers, isAdmin, reload, onAdded }) {
     setEditBusy(false);
   }
 
-  const callback = `${location.origin}/webhook`;
+  const callback = info?.callback_url || `${location.origin}/webhook`;
   const activeCount = numbers.filter((n) => n.is_active).length;
   const subCount = numbers.filter((n) => n.subscribed).length;
   const totalUnread = numbers.reduce((a, n) => a + n.unread, 0);
@@ -288,15 +289,11 @@ export default function Numbers({ numbers, isAdmin, reload, onAdded }) {
             <div className="row-end"><button className="btn primary" disabled={busy}>{busy ? 'Verifying with Meta…' : 'Verify & Add Number'}</button></div>
           </form>
 
-          <div className="panel">
-            <h3>Meta Webhook Setup</h3>
-            <p className="muted">Configure these values under Meta App → WhatsApp → Configuration and subscribe to the <strong>messages</strong> field. One webhook works for all connected numbers.</p>
-            <dl className="kv">
-              <dt>Callback URL</dt><dd>{callback}</dd>
-              <dt>Verify Token</dt><dd>{info?.verify_token || '—'}</dd>
-              <dt>Signature Verification</dt><dd>{info?.signature_check ? 'Enabled (META_APP_SECRET is set)' : 'Disabled (META_APP_SECRET not set)'}</dd>
-            </dl>
-          </div>
+          <WebhookSetupCard
+            endpoint="/numbers/webhook-info"
+            initialData={info}
+            onSaved={(next) => setInfo(next)}
+          />
 
           <div className="panel">
             <div className="row-between"><h3>Webhook Logs</h3><button className="btn small" onClick={loadLogs}><Icon name="refresh" size={14} /> Refresh</button></div>

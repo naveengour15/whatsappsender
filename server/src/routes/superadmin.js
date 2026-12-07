@@ -10,6 +10,7 @@ const { syncNumberTemplates, uploadSampleForNumber, createNumberTemplate, delete
 const { encrypt } = require('../lib/crypto');
 const wa = require('../lib/whatsapp');
 const sysWa = require('../lib/systemWhatsapp');
+const whCfg = require('../lib/webhookConfig');
 const { extendTenantSubscription } = require('./billing');
 
 const router = express.Router();
@@ -544,8 +545,10 @@ router.get('/tenants/:id/numbers', async (req, res, next) => {
        FROM wa_numbers n WHERE n.tenant_id=? ORDER BY n.id ASC`,
       [tenantId]
     );
+    const wh = await whCfg.getTenantWebhookConfig(tenantId, false);
     res.json({
-      verify_token: process.env.WEBHOOK_VERIFY_TOKEN || '',
+      verify_token: wh.verify_token,
+      webhook: wh,
       numbers: rows.map((r) => ({
         ...r,
         approved_templates: Number(r.approved_templates || 0),
@@ -1083,6 +1086,31 @@ router.post('/system-whatsapp/test-send', async (req, res) => {
   } catch (e) {
     res.status(400).json({ error: e.message || 'Failed to send test message.' });
   }
+});
+
+// 12. Super Admin: Global & Per-Client Meta Webhook Setup
+router.get('/webhook-config', async (req, res, next) => {
+  try {
+    res.json(await whCfg.getGlobalWebhookConfig(false));
+  } catch (e) { next(e); }
+});
+
+router.patch('/webhook-config', async (req, res, next) => {
+  try {
+    res.json(await whCfg.updateGlobalWebhookConfig(req.body || {}));
+  } catch (e) { next(e); }
+});
+
+router.get('/tenants/:id/webhook-config', async (req, res, next) => {
+  try {
+    res.json(await whCfg.getTenantWebhookConfig(Number(req.params.id), false));
+  } catch (e) { next(e); }
+});
+
+router.patch('/tenants/:id/webhook-config', async (req, res, next) => {
+  try {
+    res.json(await whCfg.updateTenantWebhookConfig(Number(req.params.id), req.body || {}));
+  } catch (e) { next(e); }
 });
 
 module.exports = router;

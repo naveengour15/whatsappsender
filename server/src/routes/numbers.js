@@ -3,6 +3,7 @@ const pool = require('../db');
 const { requireAuth, requireTenant, requireAdmin } = require('../lib/auth');
 const { encrypt } = require('../lib/crypto');
 const wa = require('../lib/whatsapp');
+const { getTenantWebhookConfig, updateTenantWebhookConfig } = require('../lib/webhookConfig');
 
 const router = express.Router();
 router.use(requireAuth, requireTenant);
@@ -19,17 +20,34 @@ router.get('/', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.get('/webhook-info', requireAdmin, (req, res) => {
-  res.json({
-    verify_token: process.env.WEBHOOK_VERIFY_TOKEN || '',
-    signature_check: !!process.env.META_APP_SECRET,
-    embedded_signup: {
-      enabled: !!(process.env.META_APP_ID && process.env.META_APP_SECRET && process.env.META_CONFIG_ID),
-      app_id: process.env.META_APP_ID || '',
-      config_id: process.env.META_CONFIG_ID || '',
-      graph_version: process.env.GRAPH_VERSION || 'v21.0',
-    },
-  });
+router.get('/webhook-info', requireAdmin, async (req, res, next) => {
+  try {
+    const wh = await getTenantWebhookConfig(req.tenantId, false);
+    res.json({
+      ...wh,
+      embedded_signup: {
+        enabled: !!(process.env.META_APP_ID && (wh.app_secret_set || process.env.META_APP_SECRET) && process.env.META_CONFIG_ID),
+        app_id: process.env.META_APP_ID || '',
+        config_id: process.env.META_CONFIG_ID || '',
+        graph_version: process.env.GRAPH_VERSION || 'v21.0',
+      },
+    });
+  } catch (e) { next(e); }
+});
+
+router.patch('/webhook-info', requireAdmin, async (req, res, next) => {
+  try {
+    const wh = await updateTenantWebhookConfig(req.tenantId, req.body || {});
+    res.json({
+      ...wh,
+      embedded_signup: {
+        enabled: !!(process.env.META_APP_ID && (wh.app_secret_set || process.env.META_APP_SECRET) && process.env.META_CONFIG_ID),
+        app_id: process.env.META_APP_ID || '',
+        config_id: process.env.META_CONFIG_ID || '',
+        graph_version: process.env.GRAPH_VERSION || 'v21.0',
+      },
+    });
+  } catch (e) { next(e); }
 });
 
 router.get('/webhook-logs', requireAdmin, async (req, res, next) => {
