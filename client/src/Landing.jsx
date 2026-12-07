@@ -64,7 +64,7 @@ const INDUSTRIES = [
 ];
 
 export default function Landing({ onGoLogin, onGoOnboarding }) {
-  const [brandName, setBrandName] = useState('FSR WhatsApp Cloud');
+  const [brandName, setBrandName] = useState('FSR WhatsApp Sender');
 
   useEffect(() => {
     fetch('/api/public/brand')

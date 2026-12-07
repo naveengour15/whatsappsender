@@ -76,9 +76,9 @@ function verifyPayToken(token) {
 router.get('/brand', async (req, res) => {
   try {
     const [[row]] = await pool.query("SELECT v FROM platform_settings WHERE k='company_name' LIMIT 1");
-    res.json({ company_name: row?.v || 'FSR WhatsApp Cloud' });
+    res.json({ company_name: row?.v || 'FSR WhatsApp Sender' });
   } catch {
-    res.json({ company_name: 'FSR WhatsApp Cloud' });
+    res.json({ company_name: 'FSR WhatsApp Sender' });
   }
 });
 
@@ -108,7 +108,7 @@ router.get('/onboarding-config', async (req, res) => {
     });
   } catch {
     res.json({
-      company_name: 'FSR WhatsApp Cloud',
+      company_name: 'FSR WhatsApp Sender',
       whatsapp_otp_enabled: false,
       system_wa_configured: false,
       display_phone: '',
@@ -540,7 +540,7 @@ router.post('/onboarding/payment/order', async (req, res, next) => {
       amount: amountPaise,
       currency: 'INR',
       key_id: rzp.key_id,
-      company_name: platform.company_name || 'FSR WhatsApp SaaS',
+      company_name: platform.company_name || 'FSR WhatsApp Sender',
       total_amount: totalAmount,
       setup_fee: setupFee,
       wallet_credit: walletCredit,

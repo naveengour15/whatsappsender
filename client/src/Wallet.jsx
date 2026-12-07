@@ -37,7 +37,7 @@ function printGstInvoice(inv, tenant, platform) {
       .badge{display:inline-block;padding:3px 10px;border-radius:99px;background:#e3f9f0;color:#0f9d6e;font-weight:700;font-size:11.5px;margin-top:6px}
     </style></head><body>
     <div class="top">
-      <div><h1>TAX INVOICE</h1><div class="muted">${platform?.company_name || 'FSR WhatsApp SaaS'}${platform?.company_gstin ? `<br/>GSTIN: <strong>${platform.company_gstin}</strong>` : ''}</div></div>
+      <div><h1>TAX INVOICE</h1><div class="muted">${platform?.company_name || 'FSR WhatsApp Sender'}${platform?.company_gstin ? `<br/>GSTIN: <strong>${platform.company_gstin}</strong>` : ''}</div></div>
       <div style="text-align:right"><strong>#${invNo}</strong><div class="muted">${fmtDate(inv.paid_at || inv.created_at)}</div><span class="badge">PAID</span></div>
     </div>
     <div class="grid">
@@ -129,7 +129,7 @@ export default function Wallet({ me, isAdmin, socket, onBalanceChange, onOpenSet
         key: order.key_id,
         amount: order.amount,
         currency: order.currency,
-        name: data?.platform?.company_name || 'FSR WhatsApp SaaS',
+        name: data?.platform?.company_name || 'FSR WhatsApp Sender',
         description: `Wallet Credit ${fmtInr(order.base_amount)} + ${order.gst_percent}% GST`,
         order_id: order.order_id,
         prefill: { name: me.name, email: me.email },

@@ -192,7 +192,7 @@ const mysql = require('mysql2/promise');
 
   // Seed default platform GST, Client Rates & WhatsApp/Meta Cost settings if missing
   const defaults = [
-    ['company_name', 'FSR WhatsApp SaaS'],
+    ['company_name', 'FSR WhatsApp Sender'],
     ['company_gstin', ''],
     ['gst_percent', '18'],
     ['default_rate_marketing', '0.95'],
@@ -216,6 +216,9 @@ const mysql = require('mysql2/promise');
   for (const [k, v] of defaults) {
     await conn.query('INSERT IGNORE INTO platform_settings (k, v) VALUES (?, ?)', [k, v]);
   }
+  await conn.query(
+    "UPDATE platform_settings SET v='FSR WhatsApp Sender' WHERE k='company_name' AND v IN ('FSR WhatsApp SaaS','FSR WhatsApp Cloud','FSR SaaS')"
+  );
 
   console.log(`Database "${db}" ready (multi-tenant + wallet schema verified).`);
   await conn.end();

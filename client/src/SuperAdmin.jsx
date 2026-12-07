@@ -168,9 +168,9 @@ export default function SuperAdmin({ user, onLogout, onImpersonate }) {
       <aside className={`sidebar ${menuOpen ? 'open' : ''}`} aria-label="Super Admin navigation">
         <div className="sidebar-brand-wrap">
           <div className="sidebar-brand" style={{ cursor: 'default' }}>
-            <div className="brand-orb"><span>SA</span></div>
+            <div className="brand-orb"><span>FS</span></div>
             <div className="brand-meta">
-              <strong>FSR SaaS</strong>
+              <strong>{sysSettings?.company_name || 'FSR WhatsApp Sender'}</strong>
               <small>Super Admin Console</small>
             </div>
             <span className="sidebar-close" role="button" tabIndex={0} onClick={() => setMenuOpen(false)} aria-label="Close menu">

@@ -46,7 +46,7 @@ async function getSystemWaConfig(includeSecret = false) {
   } catch { /* ignore */ }
 
   const out = {
-    company_name: map.company_name || 'FSR WhatsApp Cloud',
+    company_name: map.company_name || 'FSR WhatsApp Sender',
     enabled: configured && toggleOn,
     toggle_on: toggleOn,
     configured,
@@ -236,7 +236,7 @@ async function sendSystemOtp(phone, code, purposeOverride) {
   const buildPayload = (varCount, withBtn) => {
     const bodyValues = [strCode];
     if (varCount >= 2) bodyValues.push(purpose);
-    if (varCount >= 3) bodyValues.push(cfg.company_name || 'FSR WhatsApp');
+    if (varCount >= 3) bodyValues.push(cfg.company_name || 'FSR WhatsApp Sender');
     const components = [
       { type: 'body', parameters: bodyValues.map((v) => ({ type: 'text', text: String(v) })) },
     ];

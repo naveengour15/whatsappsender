@@ -76,7 +76,7 @@ async function getPlatformSettings() {
   const obSetup = Math.min(obTotal, Math.max(0, Number(map.onboarding_setup_fee ?? 3500)));
   const obWalletCredit = Number(Math.max(0, obTotal - obSetup).toFixed(2));
   const val = {
-    company_name: map.company_name || 'FSR WhatsApp SaaS',
+    company_name: map.company_name || 'FSR WhatsApp Sender',
     company_gstin: map.company_gstin || '',
     gst_percent: Number(map.gst_percent ?? 18),
     recharge_amounts: parseRechargeAmounts(map.recharge_amounts),

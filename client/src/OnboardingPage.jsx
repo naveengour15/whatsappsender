@@ -38,7 +38,7 @@ const VOLUMES = [
 
 export default function OnboardingPage({ onBackHome, onGoLogin, onDone }) {
   const [cfg, setCfg] = useState({
-    company_name: 'FSR WhatsApp Cloud',
+    company_name: 'FSR WhatsApp Sender',
     whatsapp_otp_enabled: false,
     system_wa_configured: false,
     display_phone: '',

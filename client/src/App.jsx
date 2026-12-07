@@ -287,7 +287,7 @@ function Shell({ user, onLogout, onExitImpersonate, onTenantUpdated }) {
   const isAdmin = user.role === 'admin' || user.role === 'super_admin';
   const tenant = user.tenant;
   const branding = tenant?.branding || {};
-  const brandTitle = tenant?.name || 'FSR WhatsApp';
+  const brandTitle = tenant?.name || 'FSR WhatsApp Sender';
   const daysLeft = tenant?.expires_at ? Math.ceil((new Date(tenant.expires_at).getTime() - Date.now()) / 86400000) : null;
 
   // Apply dynamic white-label brand accent color when configured
@@ -542,7 +542,7 @@ function Shell({ user, onLogout, onExitImpersonate, onTenantUpdated }) {
         )}
         <div className="mobile-bar">
           <button className="icon-btn" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Icon name="menu" size={20} /></button>
-          <strong className="mobile-title">{[...WORKSPACE_NAV, ...CONFIG_NAV].find(([k]) => k === page)?.[1] || 'FSR WhatsApp'}</strong>
+          <strong className="mobile-title">{[...WORKSPACE_NAV, ...CONFIG_NAV].find(([k]) => k === page)?.[1] || 'FSR WhatsApp Sender'}</strong>
           {number && <span className="pill ok">{number.label}</span>}
         </div>
 
